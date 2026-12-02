@@ -1,0 +1,183 @@
+{
+  "note": "TEST ORDERS ONLY \u2014 fictional customers, real Cotopaxi products at real prices fetched 2026-11-28. These are NOT real customer orders.",
+  "orders": [
+    {
+      "id": "1001",
+      "customer": "Emma",
+      "status": "delivered",
+      "placed_date": "2026-11-14",
+      "estimated_delivery": "2026-11-20",
+      "delivered_date": "2026-11-20",
+      "carrier": "UPS",
+      "tracking_number": "1Z999AA10123456784",
+      "items": [
+        {
+          "product_id": "7919991488573",
+          "name": "Allpa 50L Adventure Travel Pack - Del D\u00eda Dark",
+          "price": 232.5,
+          "qty": 1
+        }
+      ],
+      "total": 232.5,
+      "test_order": true
+    },
+    {
+      "id": "1002",
+      "customer": "Liam",
+      "status": "shipped",
+      "placed_date": "2026-11-22",
+      "estimated_delivery": "2026-11-28",
+      "delivered_date": null,
+      "carrier": "FedEx",
+      "tracking_number": "784512369014",
+      "items": [
+        {
+          "product_id": "7919992406077",
+          "name": "Tasra 26L Travel Pack - Del D\u00eda",
+          "price": 123.75,
+          "qty": 1
+        },
+        {
+          "product_id": "7919991750717",
+          "name": "Cotopaxi Camera Shoulder Bag - Del D\u00eda",
+          "price": 37.5,
+          "qty": 1
+        }
+      ],
+      "total": 161.25,
+      "test_order": true
+    },
+    {
+      "id": "1003",
+      "customer": "Sofia",
+      "status": "processing",
+      "placed_date": "2026-11-24",
+      "estimated_delivery": "2026-12-02",
+      "delivered_date": null,
+      "carrier": null,
+      "tracking_number": null,
+      "items": [
+        {
+          "product_id": "7906645966909",
+          "name": "Impermeo 3L Hooded Shell Jacket - Men's",
+          "price": 135.0,
+          "qty": 1
+        }
+      ],
+      "total": 135.0,
+      "test_order": true
+    },
+    {
+      "id": "1004",
+      "customer": "Noah",
+      "status": "delivered",
+      "placed_date": "2026-11-10",
+      "estimated_delivery": "2026-11-17",
+      "delivered_date": "2026-11-16",
+      "carrier": "USPS",
+      "tracking_number": "9400111899562538471123",
+      "items": [
+        {
+          "product_id": "7922073894973",
+          "name": "Encima Fleece Pullover - Men's",
+          "price": 71.25,
+          "qty": 1
+        }
+      ],
+      "total": 71.25,
+      "test_order": true
+    },
+    {
+      "id": "1005",
+      "customer": "Ava",
+      "status": "shipped",
+      "placed_date": "2026-11-23",
+      "estimated_delivery": "2026-11-27",
+      "delivered_date": null,
+      "carrier": "UPS",
+      "tracking_number": "1Z999AA10123456790",
+      "items": [
+        {
+          "product_id": "7804261040189",
+          "name": "Fuego Max Down Vest - Men's",
+          "price": 88.0,
+          "qty": 1
+        },
+        {
+          "product_id": "8021012971581",
+          "name": "Teca Fleece Beanie",
+          "price": 10.0,
+          "qty": 1
+        }
+      ],
+      "total": 98.0,
+      "test_order": true
+    },
+    {
+      "id": "1006",
+      "customer": "Mason",
+      "status": "cancelled",
+      "placed_date": "2026-11-19",
+      "estimated_delivery": null,
+      "delivered_date": null,
+      "carrier": null,
+      "tracking_number": null,
+      "items": [
+        {
+          "product_id": "8066229829693",
+          "name": "Viaje 45L Travel Duffel",
+          "price": 112.5,
+          "qty": 1
+        }
+      ],
+      "total": 112.5,
+      "test_order": true
+    },
+    {
+      "id": "1007",
+      "customer": "Mia",
+      "status": "out_for_delivery",
+      "placed_date": "2026-11-21",
+      "estimated_delivery": "2026-11-26",
+      "delivered_date": null,
+      "carrier": "FedEx",
+      "tracking_number": "784512369021",
+      "items": [
+        {
+          "product_id": "7957759033405",
+          "name": "Sombra Sun Hoodie - Men's",
+          "price": 52.5,
+          "qty": 1
+        }
+      ],
+      "total": 52.5,
+      "test_order": true
+    },
+    {
+      "id": "1008",
+      "customer": "Lucas",
+      "status": "processing",
+      "placed_date": "2026-11-25",
+      "estimated_delivery": "2026-12-03",
+      "delivered_date": null,
+      "carrier": null,
+      "tracking_number": null,
+      "items": [
+        {
+          "product_id": "7775318409277",
+          "name": "Coraza Suitcase - Carry On",
+          "price": 221.25,
+          "qty": 1
+        },
+        {
+          "product_id": "7922073796669",
+          "name": "Contiguo Fleece Pullover - Dark Mode - Men's",
+          "price": 105.0,
+          "qty": 1
+        }
+      ],
+      "total": 326.25,
+      "test_order": true
+    }
+  ]
+}
