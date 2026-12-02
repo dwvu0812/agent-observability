@@ -1,0 +1,207 @@
+"""Tests for the API + observability endpoints.
+
+Every /chat request — order lookup, RAG answer, refusal, unknown
+order — must create exactly one trace with the right spans.
+"""
+
+import main
+from tests.conftest import FakeProvider, FakeProviderLegacy, make_client, sample_chunk
+
+
+def test_health_and_ready(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    assert client.get("/health").json()["status"] == "ok"
+    ready = client.get("/ready").json()
+    assert ready["status"] in ("ok", "degraded")
+
+
+def test_order_lookup_creates_trace_with_tool_span(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat", json={"question": "Where is my order #1001?"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "delivered" in body["answer"].lower() or "1001" in body["answer"]
+    assert body["model"] == "order-lookup"
+    assert body["trace_id"]
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    assert trace["status"] == "ok"
+    assert [s["name"] for s in trace["spans"]] == ["tool_call"]
+    assert trace["spans"][0]["attributes"]["tool"] == "order_lookup"
+    assert trace["spans"][0]["attributes"]["found"] is True
+    assert trace["cost_usd"] == 0.0  # no LLM call, no cost
+
+
+def test_unknown_order_creates_trace(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    body = client.post("/chat", json={"question": "Where is my order #9999?"}).json()
+    assert "couldn't find" in body["answer"]
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    assert trace["status"] == "not_found"
+    assert trace["spans"][0]["attributes"]["found"] is False
+
+
+def test_rag_chat_creates_trace_with_all_spans(monkeypatch):
+    provider = FakeProvider(answer="Free shipping over $99.", tokens_in=800, tokens_out=20)
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
+    body = client.post(
+        "/chat", json={"question": "Is shipping free over $99?"}
+    ).json()
+    assert body["answer"] == "Free shipping over $99."
+    assert body["tokens_in"] == 800 and body["tokens_out"] == 20
+    assert body["tokens_estimated"] is False
+    assert body["cost_usd"] > 0
+    assert body["prompt_version"] == "v1"
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    names = [s["name"] for s in trace["spans"]]
+    assert names == ["retrieve", "guardrail", "llm"]
+    retrieve = trace["spans"][0]
+    assert retrieve["attributes"]["best_bm25_score"] == 10.0
+    assert retrieve["attributes"]["chunks"][0]["source"] == "docs/shipping.md"
+    assert trace["spans"][1]["attributes"]["decision"] == "pass"
+    llm = trace["spans"][2]
+    assert llm["attributes"]["tokens_in"] == 800
+    assert llm["attributes"]["prompt_version"] == "v1"
+    # cost math: 800 in * $0.30/1M + 20 out * $2.50/1M, gemini fake name
+    # falls back to default rates (unknown model "fake:test").
+    assert abs(body["cost_usd"] - (800 * 0.30 + 20 * 2.50) / 1_000_000) < 1e-9
+
+
+def test_legacy_provider_falls_back_to_estimated_tokens(monkeypatch):
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=FakeProviderLegacy()
+    )
+    body = client.post("/chat", json={"question": "Is shipping free?"}).json()
+    assert body["tokens_estimated"] is True
+    assert body["tokens_in"] > 0 and body["tokens_out"] > 0
+
+
+def test_refusal_creates_trace_without_llm_span(monkeypatch):
+    provider = FakeProvider()
+    client, _ = make_client(
+        monkeypatch, chunks=[], provider=provider, best_bm25_score=0.5
+    )
+    body = client.post("/chat", json={"question": "Do you accept Bitcoin?"}).json()
+    assert body["answer"].startswith("I don't know")
+    assert body["tokens_in"] == 0 and body["cost_usd"] == 0.0
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    assert trace["status"] == "refused"
+    names = [s["name"] for s in trace["spans"]]
+    assert names == ["retrieve", "guardrail"]
+    assert trace["spans"][1]["attributes"]["decision"] == "refuse"
+    assert provider.last_system_prompt == ""  # LLM never called
+
+
+def test_prompt_version_recorded_per_request(monkeypatch):
+    provider = FakeProvider()
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
+    body = client.post(
+        "/chat",
+        json={"question": "Is shipping free?", "prompt_version": "v2"},
+    ).json()
+    assert body["prompt_version"] == "v2"
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    assert trace["prompt_version"] == "v2"
+    # v2 must not contain the catalog-grounding sentence.
+    assert "authoritative" not in provider.last_system_prompt
+
+
+def test_v1_prompt_contains_catalog_grounding(monkeypatch):
+    provider = FakeProvider()
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
+    client.post("/chat", json={"question": "Is shipping free?"})
+    assert "authoritative" in provider.last_system_prompt
+
+
+def test_every_chat_request_leaves_a_trace(monkeypatch):
+    # Low BM25 score: only the product-named question passes the
+    # threshold (via the catalog match); the Bitcoin question refuses.
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=FakeProvider(),
+        best_bm25_score=0.5,
+    )
+    before = client.get("/traces").json()["traces"]
+    assert before == []
+    client.post("/chat", json={"question": "Where is my order #1001?"})
+    client.post("/chat", json={"question": "How much is the Allpa 35L Travel Pack - Del Dia?"})
+    client.post("/chat", json={"question": "Do you accept Bitcoin?"})
+    traces = client.get("/traces").json()["traces"]
+    assert len(traces) == 3
+    assert {t["status"] for t in traces} == {"ok", "refused"}
+
+
+def test_traces_list_and_detail_404(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    assert client.get("/traces/does-not-exist").status_code == 404
+    client.post("/chat", json={"question": "Where is my order #1002?"})
+    listed = client.get("/traces").json()["traces"]
+    assert len(listed) == 1
+    detail = client.get(f"/traces/{listed[0]['trace_id']}").json()
+    assert detail["question"] == "Where is my order #1002?"
+
+
+def test_metrics_endpoint_aggregates(monkeypatch):
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    client.post("/chat", json={"question": "Where is my order #1001?"})
+    client.post("/chat", json={"question": "Is shipping free?"})
+    m = client.get("/metrics").json()
+    assert m["total_requests"] == 2
+    assert m["latency_ms"]["p50"] is not None
+    assert m["latency_ms"]["p95"] is not None
+    assert m["by_status"]["ok"] == 2
+    assert m["avg_cost_usd_per_request"] >= 0
+    assert m["langfuse_enabled"] is False
+    assert m["eval_runs"] == []
+
+
+def test_dashboard_renders(monkeypatch):
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    html = client.get("/dashboard").text
+    assert "No traces yet" in html
+    body = client.post("/chat", json={"question": "Is shipping free?"}).json()
+    html = client.get("/dashboard").text
+    assert "requests traced" in html
+    assert "p50" in html
+    assert body["trace_id"][:12] in html  # trace listed with drill-down
+    assert "retrieve" in html and "llm" in html  # spans visible
+
+
+def test_export_traces_endpoint(monkeypatch):
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    body = client.post("/chat", json={"question": "Is shipping free?"}).json()
+    exported = client.get("/export/traces").json()
+    assert exported["trace_count"] == 1
+    assert "trace-create" in exported["events"]
+    assert body["trace_id"] in exported["events"]
+
+
+def test_prompts_endpoint(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    data = client.get("/prompts").json()
+    assert data["default"] == "v1"
+    assert {v["version"] for v in data["versions"]} == {"v1", "v2"}
+
+
+def test_blank_question_rejected(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    assert client.post("/chat", json={"question": "   "}).status_code == 422
+
+
+def test_get_order_endpoint(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    assert client.get("/orders/1001").status_code == 200
+    assert client.get("/orders/9999").status_code == 404
+
+
+def test_no_key_rag_request_records_error_trace(monkeypatch):
+    # No provider monkeypatched and no key in env: /chat must 500 AND
+    # still leave an error trace behind.
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(main.settings, "gemini_api_key", None)
+    monkeypatch.setattr(main.settings, "openai_api_key", None)
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()])
+    resp = client.post("/chat", json={"question": "Is shipping free?"})
+    assert resp.status_code == 500
+    traces = client.get("/traces").json()["traces"]
+    assert len(traces) == 1
+    assert traces[0]["status"] == "error"

@@ -1,0 +1,172 @@
+"""Tests for the observability core: cost math, percentiles, token
+estimation, the SQLite trace store, and the Langfuse JSONL export.
+No network, no API key."""
+
+import json
+import time
+
+from app.observability import (
+    Span,
+    SpanTimer,
+    Trace,
+    TraceStore,
+    cost_usd,
+    estimate_tokens,
+    export_traces_jsonl,
+    percentile,
+    price_for,
+    trace_to_langfuse_events,
+)
+
+
+def test_estimate_tokens_is_len_over_4():
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("abcd") == 1
+    assert estimate_tokens("abcde") == 2  # ceil(5/4)
+    assert estimate_tokens("x" * 100) == 25
+
+
+def test_cost_usd_gemini_list_prices():
+    # gemini-3.5-flash-lite: $0.30/1M in, $2.50/1M out.
+    assert cost_usd("gemini-3.5-flash-lite", 1_000_000, 0) == 0.30
+    assert cost_usd("gemini-3.5-flash-lite", 0, 1_000_000) == 2.50
+    assert cost_usd("gemini-3.5-flash-lite", 1_000, 100) == 0.00055
+
+
+def test_cost_usd_gpt4o_mini_rates():
+    assert cost_usd("gpt-4o-mini", 1_000_000, 1_000_000) == 0.75
+
+
+def test_cost_usd_unknown_model_falls_back_to_default_rates():
+    # Unknown model: same rates as the default (documented fallback).
+    assert cost_usd("some-future-model", 1_000_000, 0) == cost_usd(
+        "gemini-3.5-flash-lite", 1_000_000, 0
+    )
+
+
+def test_price_for_env_override(monkeypatch):
+    monkeypatch.setenv("GEMINI_3_5_FLASH_LITE_INPUT_USD_PER_M", "1.00")
+    assert price_for("gemini-3.5-flash-lite")["input"] == 1.00
+
+
+def test_percentile_nearest_rank():
+    values = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    assert percentile(values, 50) == 50
+    assert percentile(values, 95) == 100
+    assert percentile(values, 100) == 100
+    assert percentile([], 50) is None
+    assert percentile([7], 95) == 7
+
+
+def test_percentile_unsorted_input():
+    assert percentile([30, 10, 20], 50) == 20
+
+
+def test_span_timer_records_duration():
+    trace = Trace(question="q")
+    with SpanTimer(trace, "retrieve", {"top_k": 3}):
+        time.sleep(0.01)
+    assert len(trace.spans) == 1
+    span = trace.spans[0]
+    assert span.name == "retrieve"
+    assert span.duration_ms >= 5
+    assert span.attributes["top_k"] == 3
+
+
+def test_trace_store_roundtrip(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    trace = Trace(
+        request_id="r1", question="Where is my order #1001?",
+        answer="Order #1001 was delivered.", model="order-lookup",
+        prompt_version="v1", status="ok", latency_ms=12.5,
+        spans=[Span(name="tool_call", duration_ms=3.0,
+                    attributes={"tool": "order_lookup"})],
+    )
+    store.save_trace(trace)
+    assert store.count_traces() == 1
+    got = store.get_trace(trace.trace_id)
+    assert got is not None
+    assert got["question"] == "Where is my order #1001?"
+    assert got["status"] == "ok"
+    assert len(got["spans"]) == 1
+    assert got["spans"][0]["name"] == "tool_call"
+    assert got["spans"][0]["attributes"]["tool"] == "order_lookup"
+    assert store.get_trace("nope") is None
+
+
+def test_trace_store_list_newest_first(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(3):
+        store.save_trace(Trace(question=f"q{i}", created_at=1000.0 + i))
+    listed = store.list_traces()
+    assert [t["question"] for t in listed] == ["q2", "q1", "q0"]
+
+
+def test_metrics_aggregates(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i, lat in enumerate([100, 200, 300, 400]):
+        store.save_trace(Trace(
+            question=f"q{i}", model="gemini-3.5-flash-lite",
+            prompt_version="v1", status="ok",
+            tokens_in=1000, tokens_out=100, latency_ms=lat,
+            cost_usd=cost_usd("gemini-3.5-flash-lite", 1000, 100),
+        ))
+    m = store.metrics()
+    assert m["total_requests"] == 4
+    assert m["latency_ms"]["p50"] == 200
+    assert m["latency_ms"]["p95"] == 400
+    assert m["total_tokens_in"] == 4000
+    assert m["total_tokens_out"] == 400
+    assert m["avg_cost_usd_per_request"] == round(4 * 0.00055 / 4, 6)
+    assert m["by_prompt_version"] == {"v1": 4}
+    assert m["by_status"] == {"ok": 4}
+
+
+def test_metrics_empty_store(tmp_path):
+    m = TraceStore(tmp_path / "t.db").metrics()
+    assert m["total_requests"] == 0
+    assert m["latency_ms"]["p50"] is None
+    assert m["avg_cost_usd_per_request"] == 0.0
+
+
+def test_eval_run_roundtrip(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    run = {
+        "run_id": "live_v1_20261202-120000", "started_at": 1700000000.0,
+        "mode": "live", "model": "gemini-3.5-flash-lite",
+        "prompt_version": "v1", "total": 34, "passed": 32,
+        "accuracy": 32 / 34, "judge_passed": 2, "judge_total": 3,
+        "results": [{"question": "q", "passed": True}],
+    }
+    store.save_eval_run(run)
+    runs = store.list_eval_runs()
+    assert len(runs) == 1
+    assert runs[0]["run_id"] == run["run_id"]
+    assert runs[0]["results"][0]["passed"] is True
+
+
+def test_langfuse_events_shape():
+    trace = Trace(
+        question="q", answer="a", model="gemini-3.5-flash-lite",
+        prompt_version="v1", status="ok", tokens_in=10, tokens_out=5,
+        spans=[Span(name="retrieve", duration_ms=12.0,
+                    attributes={"best_bm25_score": 8.5})],
+    )
+    events = trace_to_langfuse_events(trace)
+    assert events[0]["type"] == "trace-create"
+    assert events[0]["body"]["id"] == trace.trace_id
+    assert events[0]["body"]["metadata"]["prompt_version"] == "v1"
+    assert events[1]["type"] == "span-create"
+    assert events[1]["body"]["traceId"] == trace.trace_id
+    assert events[1]["body"]["name"] == "retrieve"
+    assert events[1]["body"]["startTime"].endswith("Z")
+
+
+def test_export_jsonl_roundtrip(tmp_path):
+    trace = Trace(question="q", answer="a", spans=[Span(name="llm", duration_ms=1.0)])
+    out = tmp_path / "out.jsonl"
+    n = export_traces_jsonl([trace], out)
+    assert n == 2  # 1 trace-create + 1 span-create
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    assert lines[0]["type"] == "trace-create"
+    assert lines[1]["type"] == "span-create"
