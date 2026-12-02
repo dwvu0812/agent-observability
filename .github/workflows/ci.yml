@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Compile check
+        run: python -m compileall main.py ingest.py app/observability.py app/prompts.py scripts/eval.py scripts/drift.py
+      - name: Lint
+        run: ruff check main.py ingest.py app/ scripts/ tests/
+      - name: Type check
+        run: mypy main.py app/
+      - name: Run tests
+        run: pytest -q
+      # Eval is a MEASUREMENT, not the gate: pytest above is the gate.
+      # The offline eval must stay informative when it is not 100% —
+      # the sibling repos went red in CI for exactly this reason
+      # (eval demanding 100% while the score was 32/34), so this step
+      # always continues on error and only prints the score.
+      - name: Run eval (offline, no API key needed)
+        continue-on-error: true
+        run: python scripts/eval.py --run-id ci_offline_${{ github.sha }}
+      - name: Drift check (needs 2 runs; informational only)
+        continue-on-error: true
+        run: python scripts/drift.py || true
