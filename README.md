@@ -1,0 +1,397 @@
+# Agent Observability — production observability for an AI support agent
+
+> "The eval says 32/34, but production is blind: which question costs
+> how much, which one is slow, which one broke after the last prompt
+> change — and how would we even know?"
+
+That is the gap this repo closes. It is a support chatbot for Cotopaxi
+(a real outdoor-gear brand on Shopify) **with the observability layer
+a production agent needs**: every request is traced, every token and
+cent is accounted for, every prompt change is versioned and measured
+against the eval set, and drift is flagged instead of discovered by
+customers.
+
+## What is new here vs the sibling repos
+
+The agent core is **adapted from
+[shopify-support-agent](https://github.com/dwvu0812/shopify-support-agent)**
+(same hybrid Chroma + BM25 retrieval with RRF fusion, same
+deterministic order lookup, same relevance threshold) on the same real
+Cotopaxi data — the agent itself is not the new work. The new work is
+everything around it:
+
+| Capability | This repo | Sibling repos |
+|---|---|---|
+| Per-request trace (retrieve / LLM / tool / guardrail spans) | ✅ every `/chat` request | ❌ none |
+| Token + cost + latency per request, p50/p95 | ✅ `GET /metrics` | ❌ none |
+| Dashboard with trace drill-down + eval over time | ✅ `GET /dashboard` | ❌ none |
+| Eval-as-dataset with run history | ✅ 34 cases, stored runs | script only, no history |
+| LLM-as-judge for open-ended questions | ✅ `--judge` | ❌ none |
+| Drift detection (prompt change → score change) | ✅ `scripts/drift.py` | ❌ none |
+| Prompt registry / versioning | ✅ v1 + v2 ablation | ❌ none |
+| Langfuse-compatible export (JSONL + SDK) | ✅ no account needed | ❌ none |
+
+## Live demo
+
+```bash
+git clone <this-repo>
+cd agent-observability
+pip install -r requirements.txt
+cp .env.example .env        # add ONE key: GEMINI_API_KEY (free) or OPENAI_API_KEY
+python ingest.py            # index docs/ into Chroma (needs the key)
+uvicorn main:app --reload
+```
+
+Then try it:
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/dashboard        # HTML dashboard
+curl http://127.0.0.1:8000/metrics          # JSON aggregates
+curl http://127.0.0.1:8000/traces           # recent traces with spans
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Where is my order #1002?"}'
+```
+
+Every `/chat` response carries its `trace_id`, `prompt_version`,
+`tokens_in` / `tokens_out`, `cost_usd` and `latency_ms` — fetch the
+full trace at `GET /traces/{trace_id}`.
+
+Docker:
+
+```bash
+docker compose up --build
+```
+
+## What it does
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | Liveness, always cheap, no dependency checked. |
+| `GET /ready` | Readiness: is an LLM configured, is retrieval available? |
+| `POST /chat {"question": "...", "prompt_version": "v1"}` | Answers in English. Returns `answer`, `citations`, `model`, `retrieved`, plus `order` / `products` when relevant — and `trace_id`, `prompt_version`, `tokens_in/out`, `cost_usd`, `latency_ms`. |
+| `GET /orders/{order_id}` | One order by id. 404 when unknown. |
+| `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
+| `GET /traces` | Most recent traces (newest first), each with its spans. |
+| `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
+| `GET /metrics` | Aggregate token / cost / latency (p50/p95), by model / prompt version / status, plus latest eval runs. |
+| `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework. |
+| `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). |
+| `GET /prompts` | The versioned prompt registry. |
+| `POST /admin/docs` | Upload or replace a knowledge-base doc and re-index it. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
+
+Example `/chat` response (RAG question):
+
+```json
+{
+  "answer": "Free economy shipping on orders over $99.",
+  "citations": [{ "source": "docs/shipping.md", "chunk": 2, "text": "..." }],
+  "model": "gemini-3.5-flash-lite",
+  "retrieved": true,
+  "trace_id": "9f2c…",
+  "prompt_version": "v1",
+  "tokens_in": 812,
+  "tokens_out": 18,
+  "tokens_estimated": false,
+  "cost_usd": 0.000289,
+  "latency_ms": 2140.5
+}
+```
+
+## How it works
+
+```
+customer question ──► order id? ──yes──► tool_call span ──► order data (deterministic, no LLM)
+                      └─no──► retrieve span (vector top-10 + BM25 top-10, RRF k=60)
+                              ──► guardrail span (best BM25 < 3.0 + no product named → refuse)
+                              ──► llm span (model, prompt version, tokens in/out)
+                              ──► trace saved (SQLite) + forwarded to Langfuse (if keys set)
+```
+
+- **Trace model** (`app/observability.py`): one `Trace` per `/chat`
+  request, with timed `Span`s. `retrieve` records top-k, best BM25
+  score and the ranked chunks (source, score); `llm` records model,
+  prompt version and token counts; `tool_call` records the order id
+  and whether it was found; `guardrail` records the threshold check
+  and its refuse/pass decision. A trace is recorded for *every*
+  request that reaches the handler — order lookup, RAG answer,
+  refusal, unknown order, and provider errors (status `error`).
+  Validation rejections (blank question, 422) happen in FastAPI
+  before the handler and are logged with a request id, not stored.
+- **Token / cost accounting:** token counts come from the provider's
+  `usageMetadata` (Gemini) / `usage` (OpenAI) when present; otherwise
+  the documented `len(text)/4` estimate, always labelled
+  `tokens_estimated: true` in the trace and response. Cost is computed
+  from public list prices — `gemini-3.5-flash-lite` $0.30/1M in,
+  $2.50/1M out (Google list price, checked 2026-12-02); `gpt-4o-mini`
+  $0.15/$0.60. Rates are overridable via env
+  (`GEMINI_3_5_FLASH_LITE_INPUT_USD_PER_M`, …). Cost is an *estimate
+  from list prices*, not a bill — and free-tier usage costs $0 in
+  reality; the number answers "what would this cost at scale?".
+- **Latency:** per-request total in the trace; p50/p95 over stored
+  traces in `GET /metrics` (nearest-rank percentile).
+- **Dashboard:** plain server-rendered HTML — totals, p50/p95, avg
+  cost/request, token totals, eval score over time, and the 20 most
+  recent traces, each expandable to its spans. No build step.
+- **Prompt registry** (`app/prompts.py`): v1 is the production prompt
+  from shopify-support-agent (catalog lines authoritative for a named
+  product's price/stock, accent-tolerant). v2 is a deliberate
+  **ablation** — the catalog-grounding paragraph removed — so the
+  effect of that paragraph is measurable: run the eval on v1, run it
+  on v2, `scripts/drift.py` shows what changed. See "Eval results".
+- **Eval** (`scripts/eval.py`): the same 34 realistic customer
+  questions as shopify-support-agent (copied verbatim — same dataset,
+  so the numbers are comparable), scored the same way (expected fact
+  in the answer AND expected citation present; refusal cases on the
+  answer only). Additions: `--prompt-version` (sent with live
+  requests, stored with the run), `--judge` (LLM-as-judge for the 3
+  open-ended cases where the substring scorer is wording-flaky: Q26
+  chest 42", Q28 Brazil, Q32 ambiguous "How much is the Allpa?"),
+  and run history — every run is saved to `eval-runs/<run_id>.json`
+  and to the `eval_runs` table the dashboard reads. The judge verdict
+  is reported separately and **never overrides** the substring score:
+  the judge has run-to-run variance, and letting it rewrite scores
+  would hide real regressions.
+- **Drift** (`scripts/drift.py`): compares the two latest runs (or
+  `--a` / `--b`). A regression is an accuracy drop OR any question
+  that passed before and fails now (one fix hiding one break is still
+  drift). Exit 1 on regression, 0 otherwise.
+- **Langfuse** (`app/observability.py`, `LangfuseExporter`): traces
+  are exportable as JSONL in Langfuse ingestion-API format
+  (`trace-create` + `span-create` events — the same shape the SDK
+  sends). With `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` /
+  `LANGFUSE_HOST` set, the real Langfuse SDK (v5, lazy import) also
+  sends each trace live as a trace with typed observations
+  (retriever / generation / tool / guardrail). **Without keys the
+  exporter is a no-op and nothing breaks** — no account is needed to
+  run this repo. Any export failure is logged and swallowed:
+  observability must never break the request path. (Known quirk: this
+  VM's `NO_PROXY` contains bracketed IPv6 entries httpx cannot parse;
+  the exporter strips them while constructing the Langfuse client.)
+
+## What is real, what is still test
+
+Same data as the sibling repos — see `REAL-DATA.md` and
+`data/real-source/SOURCE.md` for the full provenance.
+
+**Real now:** 30 real Cotopaxi products in `data/products.json`
+(real names, prices, descriptions, variant options, Shopify ids —
+27 in stock, 3 out of stock), and real policy facts in `docs/`
+(7 files: 60-day returns, $6 return fee, free economy shipping over
+$99, lifetime "Guaranteed for Good" warranty, size guide, Fuego care,
+16 no-ship countries). The full 250-product catalog as fetched is kept
+in `data/real-source/raw/products-full.json`.
+
+**Still TEST (not real):** the 8 orders in `data/orders.json` — items
+are real Cotopaxi products at real prices with recomputed totals, but
+customers, dates, carriers and tracking numbers are fictional demo
+values. Every order carries `"test_order": true`.
+
+## Eval results
+
+<!-- LIVE RESULTS — measured 2026-12-02, runs in eval-runs/. -->
+
+| Run (2026-12-02, `gemini-3.5-flash-lite`) | Result |
+|---|---|
+| Offline, prompt v1 (BM25 half, no key) | **34/34 = 100%** |
+| Live, full stack, prompt v1 | **34/34 = 100%** |
+| Live, full stack, prompt v2 (ablation) | **33/34 = 97%** |
+
+Drift demo (v1 → v2): `scripts/drift.py --a live_v1_20261202
+--b live_v2_20261202` exits 1 and flags the regression — accuracy
+**-2.9%**, exactly one flip, and it is the case the ablation
+targeted:
+
+- **Q34 — "How much is the Allpa 35L Travel Pack - Del Dia?"**
+  (note: no accent on "Dia"): v1 answered *"The Allpa 35L Travel
+  Pack is $157.50 and is out of stock."* v2 answered *"I don't know
+  — the shop documents don't cover that."* Without the
+  catalog-grounding paragraph ("a missing accent does not make it a
+  different product"), the model refused the accent-less product name
+  instead of answering from the catalog line. The ablation proves the
+  paragraph earns its place — and the drift script catches the
+  regression automatically.
+
+LLM-as-judge (open cases Q26/Q28/Q32, both live runs): **3/3 PASS on
+v1 and 3/3 PASS on v2** — the judge agrees the three wording-flaky
+cases are answered correctly in both runs, including Q26 (chest 42"
+→ size L) and Q28 (Brazil — "does not currently ship"), the two cases
+that failed the sibling repo's 02/12 live run on wording variance
+alone. Judge verdicts are advisory only and never change the scores
+above.
+
+Measured cost/latency (live runs, 34 questions each):
+
+| | v1 run | v2 run |
+|---|---|---|
+| Total cost (list prices) | $0.007166 | $0.006480 |
+| Avg cost / question | $0.000211 | $0.000191 |
+| p50 latency | 1589 ms | 1488 ms |
+| Max latency | 2223 ms | 2282 ms |
+
+Dashboard aggregate after both live runs (70 requests traced):
+p50 **1523 ms**, p95 **1973 ms**, avg cost **$0.000198/request**.
+Token counts are provider-reported (`usageMetadata`), not estimated,
+for every LLM request in these runs.
+
+**Method notes (same as the sibling repo, plus the new parts):** the
+offline run measures retrieval + order lookup, the parts this repo
+owns — order questions go through the real `order_answer` code, RAG
+questions through the BM25 half of the hybrid retriever (same index,
+same heading boost, same relevance threshold) with an extractive
+answer. The vector half needs an embedding key, so offline is
+BM25-only; the live run (`--url`) measures the full stack including
+the LLM. Offline mode is prompt-independent by construction (no LLM
+is called): the prompt version is recorded with the run but cannot
+change the offline score — offline measures retrieval, live measures
+the full stack including the prompt. The live runs needed pacing
+(`--delay 5`, default 5s): back-to-back questions hit the Gemini
+free-tier per-minute limit, and the daily free-tier quota (500
+generate requests/day) was exhausted mid-day more than once in the
+sibling repos.
+
+## Production features
+
+- **Validation:** Pydantic request/response models, question length
+  limits, whitespace-only questions rejected (422 even without a key).
+- **Provider abstraction:** one `LLMProvider` interface, OpenAI
+  (`gpt-4o-mini`) and Gemini (`gemini-3.5-flash-lite`, REST via
+  `urllib`, no extra SDK) behind it, plus `generate_with_usage` for
+  real token counts. Only one key is needed; OpenAI wins if both
+  are set.
+- **Retries + timeouts:** transient provider errors (429 / 5xx) are
+  retried with exponential backoff, up to 3 attempts, 60s timeout.
+  A 400 from the provider is not retried.
+- **Observability:** structured JSON logs, `X-Request-ID` on every
+  response, `/health` + `/ready`, per-request traces in SQLite,
+  Langfuse-compatible JSONL export.
+- **Safety:** rate limit 60 req/min per IP on `/chat` (429 with
+  `Retry-After`), CORS allow-list via env, generic 500 handler that
+  never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
+  git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
+  requires a token.
+- **Tests + CI:** `pytest` suite (**53 tests**) with fake LLM provider
+  and fake retriever (no key, no Chroma needed): trace creation for
+  every request type, cost math, p50/p95 math, dashboard + metrics
+  endpoints, eval scoring + judge (mocked LLM), drift detection
+  (score drop → flag), prompt versioning, exporter no-op without keys.
+  GitHub Actions runs compile check + ruff + mypy + tests on every
+  push; the offline eval step has `continue-on-error: true` — pytest
+  is the gate, the eval only prints its score (lesson from the sibling
+  repos, whose CI went red because the eval demanded 100%).
+  `ruff check` is clean; `mypy` is clean.
+- **Deploy:** `Dockerfile` (Python 3.12-slim, non-root user,
+  healthcheck, honours `$PORT`) and `docker-compose.yml` with
+  persistent Chroma + traces volumes.
+
+## Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENAI_API_KEY` | — | OpenAI key (priority if both set) |
+| `GEMINI_API_KEY` | — | Gemini key, free tier at Google AI Studio |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI chat model |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini chat model |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Gemini embedding model |
+| `CHROMA_PATH` | `./chroma_db` | Chroma persistent directory |
+| `DATA_DIR` | `./data` | Products + orders JSON |
+| `DOCS_DIR` | `./docs` | Knowledge-base Markdown |
+| `TRACE_DB_PATH` | `./traces.db` | SQLite trace + eval-run store |
+| `PROMPT_VERSION` | `v1` | Default prompt version for `/chat` |
+| `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | — | Langfuse Cloud keys (optional; no-op without) |
+| `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Langfuse host (Cloud or self-hosted) |
+| `GEMINI_3_5_FLASH_LITE_INPUT_USD_PER_M` | `0.30` | Cost override, input $/1M tokens |
+| `GEMINI_3_5_FLASH_LITE_OUTPUT_USD_PER_M` | `2.50` | Cost override, output $/1M tokens |
+| `ADMIN_TOKEN` | — | If set, `/admin/docs` requires `X-Admin-Token` |
+| `RETRIEVAL_TOP_K` | `3` | Chunks retrieved per question |
+| `RETRIEVAL_MIN_BM25_SCORE` | `3.0` | Relevance threshold for refusal |
+| `MAX_QUESTION_LENGTH` | `2000` | Max question length (chars) |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Per-IP limit on `/chat` |
+| `LLM_TIMEOUT_SECONDS` | `60` | LLM request timeout |
+| `LOG_LEVEL` | `INFO` | Log level |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins |
+
+Notes: `gemini-2.5-flash-lite` is no longer available to new users (404);
+`gemini-3.8-flash` was temporarily overloaded (503) when tested on
+24 Nov 2026, so the default is `gemini-3.5-flash-lite`.
+
+## Connecting Langfuse Cloud (optional)
+
+1. Create a free account at https://cloud.langfuse.com (or run
+   Langfuse self-hosted) — no account is needed to run this repo,
+   this only adds the cloud backend.
+2. In Langfuse: Settings → API Keys → create a key pair.
+3. Add to `.env`:
+   ```
+   LANGFUSE_PUBLIC_KEY=pk-lf-...
+   LANGFUSE_SECRET_KEY=sk-lf-...
+   LANGFUSE_HOST=https://cloud.langfuse.com
+   ```
+4. Restart the API. Every `/chat` trace now also appears in Langfuse
+   as a trace with `retrieve` (retriever), `llm` (generation, with
+   usage + cost), `tool_call` (tool) and `guardrail` (guardrail)
+   observations. Check `GET /metrics` — `langfuse_enabled: true`.
+5. Without keys, use `GET /export/traces` or
+   `python scripts/export_traces.py` to get the same traces as JSONL
+   in Langfuse ingestion-API format, replayable into Langfuse later.
+
+## Project structure
+
+```
+main.py            # FastAPI app: settings, providers, retrieval, order tool,
+                   #   tracing in /chat, /traces /metrics /dashboard /export
+ingest.py          # chunk + embed docs/ into Chroma
+app/observability.py  # Trace/Span model, SQLite TraceStore, cost + p50/p95,
+                   #   Langfuse JSONL export + SDK exporter (no-op w/o keys)
+app/prompts.py     # versioned prompt registry (v1 production, v2 ablation)
+data/products.json # real Cotopaxi catalog snapshot, 30 products (2026-11-28)
+data/orders.json   # TEST orders (8) — real products, fictional customers
+data/real-source/  # raw fetches + SOURCE.md as evidence for the snapshot
+docs/              # knowledge base: products, shipping, returns, warranty, faq, size-guide, care
+REAL-DATA.md       # how the real data was fetched + dev-store setup guide
+scripts/eval.py    # 34-question eval (offline/live) + LLM-as-judge + run history
+scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agent)
+scripts/drift.py   # compare two eval runs, flag regressions
+scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
+eval-runs/         # recorded eval runs (JSON, committed as evidence)
+tests/             # 53 tests: traces, cost, percentiles, dashboard, eval, drift, prompts, exporter
+Dockerfile / docker-compose.yml
+.github/workflows/ci.yml
+```
+
+## Limits that still exist (honest list)
+
+- **Traces live in local SQLite.** That is a demo store: single file,
+  no replication, no retention policy, no auth on `/traces`. A
+  production deployment needs Langfuse Cloud (or Postgres + OTLP) as
+  the backend — the exporter is built for exactly that move.
+- **Cost is an estimate from public list prices**, not a bill; token
+  counts are provider-reported when available, otherwise the len/4
+  estimate (labelled in every trace).
+- **The LLM-as-judge has run-to-run variance** — that is why its
+  verdict never overrides the substring score, and why it only judges
+  3 open-ended cases.
+- **No streaming** (`/chat` answers in one response; time-to-first-token
+  is not measured yet) and **single-turn only** (no conversation
+  memory) — same as the sibling repo.
+- **No reranker** (hybrid is vector + BM25 with RRF, no cross-encoder)
+  and **no live Shopify connection** (local snapshot + TEST orders;
+  the live Admin API client lives in shopify-support-agent).
+- **The offline eval cannot measure prompt changes** (no LLM is
+  called) — prompt drift is only measurable in live runs.
+- **Eval scores fluctuate ±1–2 per live run** on wording variance
+  (Q26/Q28 in particular) — the same flakiness the sibling repo
+  documents; the judge exists to say whether a miss is a real error
+  or a phrasing difference.
+
+## Roadmap
+
+1. Langfuse Cloud connected + a public dashboard link (needs the
+   user's Langfuse account — keys are theirs to create).
+2. Streaming `/chat` (SSE) with time-to-first-token in the trace.
+3. Trace-based alerting: p95 latency or cost/request crossing a
+   threshold → a flagged trace list (the data is already stored).
+4. Reranker (cross-encoder) as a `rerank` span, measured against the
+   same 34-case eval.
+5. Multi-turn memory, ported from langgraph-support-agent.

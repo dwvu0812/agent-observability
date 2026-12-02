@@ -1,0 +1,1548 @@
+"""Agent observability — production observability for an AI support agent.
+
+The agent core is adapted from shopify-support-agent (same hybrid
+Chroma + BM25 retrieval with RRF fusion, same deterministic order
+lookup, same relevance threshold) on the same real Cotopaxi data.
+This repo's NEW contribution is the observability layer around it:
+
+- Every ``/chat`` request produces one Trace (``retrieve`` / ``llm`` /
+  ``tool_call`` / ``guardrail`` spans with durations), stored in
+  SQLite (``traces.db``) and exportable as Langfuse-compatible JSONL.
+- Token / cost / latency accounting per request (``GET /metrics``),
+  with cost from public Gemini list prices (see app/observability.py).
+- A server-rendered dashboard (``GET /dashboard``) with totals,
+  p50/p95 latency, cost/request, recent traces with span drill-down,
+  and eval scores over time.
+- Eval-as-dataset (the same 34 cases as shopify-support-agent) with
+  substring scoring + LLM-as-judge for open questions, run history in
+  SQLite, and drift detection (``scripts/drift.py``).
+- A versioned prompt registry (``app/prompts.py``): v1 is the
+  production prompt, v2 is a deliberate ablation (catalog-grounding
+  paragraph removed) so drift is measurable, not asserted.
+
+No Langfuse account is needed to run this repo: traces live locally
+and the Langfuse exporter is a no-op without keys. With keys set
+(``LANGFUSE_PUBLIC_KEY`` / ``LANGFUSE_SECRET_KEY`` / ``LANGFUSE_HOST``)
+the same traces are also sent to Langfuse Cloud via its SDK.
+
+Run it
+------
+::
+
+    cp .env.example .env   # add ONE key (needed for RAG answers only)
+    pip install -r requirements.txt
+    python ingest.py       # index docs/ into Chroma
+    uvicorn main:app --reload
+
+Then ``GET /health``, ``GET /dashboard`` and
+``POST /chat {"question": "Where is my order #1002?"}``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from openai import OpenAI
+from pydantic import BaseModel, Field, field_validator
+
+from app.observability import (
+    LangfuseExporter,
+    Span,
+    SpanTimer,
+    Trace,
+    TraceStore,
+    cost_usd,
+    estimate_tokens,
+    trace_to_langfuse_events,
+)
+from app.prompts import (
+    DEFAULT_PROMPT_VERSION,
+    REFUSAL_SENTENCE,
+    build_system_prompt,
+    list_versions,
+)
+
+load_dotenv()
+
+# ---------------------------------------------------------------------------
+# Logging: one JSON line per event, with the request id attached.
+# ---------------------------------------------------------------------------
+
+request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            "level": record.levelname,
+            "logger": record.name,
+            "request_id": request_id_var.get(),
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False)
+
+
+logger = logging.getLogger("shop_support_agent")
+handler = logging.StreamHandler()
+handler.setFormatter(JsonFormatter())
+logger.handlers = [handler]
+logger.propagate = False
+
+
+# ---------------------------------------------------------------------------
+# Settings: every knob comes from the environment, with a safe default.
+# A missing LLM key is not a startup error — the app still boots so
+# /health works, order lookup works, and /chat explains the problem
+# (500) instead of crashing.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Settings:
+    openai_api_key: str | None = field(
+        default_factory=lambda: os.getenv("OPENAI_API_KEY") or None
+    )
+    gemini_api_key: str | None = field(
+        default_factory=lambda: os.getenv("GEMINI_API_KEY") or None
+    )
+    openai_model: str = field(
+        default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    )
+    gemini_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    )
+    gemini_embedding_model: str = field(
+        default_factory=lambda: os.getenv(
+            "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"
+        )
+    )
+    chroma_path: str = field(
+        default_factory=lambda: os.getenv("CHROMA_PATH", "./chroma_db")
+    )
+    chroma_collection: str = "docs"
+    data_dir: str = field(default_factory=lambda: os.getenv("DATA_DIR", "./data"))
+    docs_dir: str = field(default_factory=lambda: os.getenv("DOCS_DIR", "./docs"))
+    admin_token: str | None = field(
+        default_factory=lambda: os.getenv("ADMIN_TOKEN") or None
+    )
+    shop_url: str | None = field(
+        default_factory=lambda: os.getenv("SHOP_URL") or None
+    )
+    shopify_admin_token: str | None = field(
+        default_factory=lambda: os.getenv("SHOPIFY_ADMIN_TOKEN") or None
+    )
+    retrieval_top_k: int = field(
+        default_factory=lambda: int(os.getenv("RETRIEVAL_TOP_K", "3"))
+    )
+    retrieval_min_bm25_score: float = field(
+        default_factory=lambda: float(os.getenv("RETRIEVAL_MIN_BM25_SCORE", "3.0"))
+    )
+    max_question_length: int = field(
+        default_factory=lambda: int(os.getenv("MAX_QUESTION_LENGTH", "2000"))
+    )
+    rate_limit_per_minute: int = field(
+        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+    )
+    llm_timeout_seconds: float = field(
+        default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+    )
+    llm_max_retries: int = 3
+    cors_origins: list[str] = field(
+        default_factory=lambda: [
+            o.strip()
+            for o in os.getenv(
+                "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+            ).split(",")
+            if o.strip()
+        ]
+    )
+    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
+    # --- observability settings -------------------------------------
+    trace_db_path: str = field(
+        default_factory=lambda: os.getenv("TRACE_DB_PATH", "./traces.db")
+    )
+    prompt_version: str = field(
+        default_factory=lambda: os.getenv("PROMPT_VERSION", DEFAULT_PROMPT_VERSION)
+    )
+    langfuse_public_key: str | None = field(
+        default_factory=lambda: os.getenv("LANGFUSE_PUBLIC_KEY") or None
+    )
+    langfuse_secret_key: str | None = field(
+        default_factory=lambda: os.getenv("LANGFUSE_SECRET_KEY") or None
+    )
+    langfuse_host: str = field(
+        default_factory=lambda: os.getenv(
+            "LANGFUSE_HOST", "https://cloud.langfuse.com"
+        )
+    )
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.openai_api_key or self.gemini_api_key)
+
+    @property
+    def provider_name(self) -> str:
+        if self.openai_api_key:
+            return f"openai:{self.openai_model}"
+        if self.gemini_api_key:
+            return f"gemini:{self.gemini_model}"
+        return "none"
+
+
+settings = Settings()
+logger.setLevel(settings.log_level.upper())
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{settings.gemini_model}:generateContent"
+)
+
+
+# ---------------------------------------------------------------------------
+# Observability singletons: the trace store (SQLite) and the Langfuse
+# exporter (no-op without keys). Tests replace them via
+# ``main.get_trace_store`` / ``main.get_langfuse_exporter`` overrides
+# or by pointing settings.trace_db_path at a temp file and resetting
+# ``main._trace_store``.
+# ---------------------------------------------------------------------------
+
+_trace_store: TraceStore | None = None
+_langfuse_exporter: LangfuseExporter | None = None
+
+
+def get_trace_store() -> TraceStore:
+    global _trace_store
+    if _trace_store is None:
+        _trace_store = TraceStore(settings.trace_db_path)
+    return _trace_store
+
+
+def get_langfuse_exporter() -> LangfuseExporter:
+    global _langfuse_exporter
+    if _langfuse_exporter is None:
+        _langfuse_exporter = LangfuseExporter(
+            public_key=settings.langfuse_public_key,
+            secret_key=settings.langfuse_secret_key,
+            host=settings.langfuse_host,
+        )
+    return _langfuse_exporter
+
+
+def _finalize_trace(trace: Trace, started: float) -> Trace:
+    """Fill the trace's totals, persist it, and best-effort forward it
+    to Langfuse. Never raises — a store/export failure must not fail
+    the chat response it observes."""
+    trace.latency_ms = (time.time() - started) * 1000
+    trace.cost_usd = cost_usd(trace.model, trace.tokens_in, trace.tokens_out)
+    try:
+        get_trace_store().save_trace(trace)
+    except Exception:
+        logger.exception("trace store save failed")
+    try:
+        get_langfuse_exporter().send_trace(trace)
+    except Exception:
+        logger.exception("langfuse export failed")
+    return trace
+
+
+def _generate_with_usage(provider, system_prompt: str, question: str):
+    """Call the provider, using generate_with_usage when it exists
+    (real providers) and falling back to generate + len/4 estimate
+    (test fakes). Returns (text, tokens_in, tokens_out, estimated)."""
+    fn = getattr(provider, "generate_with_usage", None)
+    if callable(fn):
+        return fn(system_prompt, question)
+    text = provider.generate(system_prompt, question)
+    return (
+        text,
+        estimate_tokens(system_prompt + question),
+        estimate_tokens(text),
+        True,
+    )
+
+# ---------------------------------------------------------------------------
+# API models: the contract. /chat always returns this shape, whether or
+# not retrieval found anything — clients never have to guess.
+# ---------------------------------------------------------------------------
+
+
+class Citation(BaseModel):
+    source: str
+    chunk: int
+    text: str = ""
+
+
+class OrderItem(BaseModel):
+    product_id: str
+    name: str
+    qty: int
+    price: float
+
+
+class OrderInfo(BaseModel):
+    id: str
+    status: str  # processing | shipped | out_for_delivery | delivered | cancelled
+    customer: str
+    items: list[OrderItem]
+    total: float
+    tracking_number: str | None = None
+    carrier: str | None = None
+    placed_date: str
+    estimated_delivery: str | None = None
+    delivered_date: str | None = None
+
+
+class ProductCard(BaseModel):
+    id: str
+    name: str
+    price: float
+    # Availability only: Shopify's public catalog does not publish
+    # inventory counts, so there is deliberately no stock quantity.
+    in_stock: bool
+    variants: list[str] = []
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    # Prompt version for this request; defaults to PROMPT_VERSION env.
+    # Unknown versions fall back to v1 in the registry (and are recorded
+    # as-requested in the trace, so a typo is visible, not silent).
+    prompt_version: str | None = None
+
+    @field_validator("question")
+    @classmethod
+    def question_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("question must not be blank")
+        return value.strip()
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    citations: list[Citation] = []
+    model: str
+    retrieved: bool = False
+    order: OrderInfo | None = None
+    products: list[ProductCard] = []
+    # Observability: every /chat response carries its trace id, so a
+    # client can fetch the full trace from GET /traces/{trace_id}.
+    trace_id: str = ""
+    prompt_version: str = DEFAULT_PROMPT_VERSION
+    tokens_in: int = 0
+    tokens_out: int = 0
+    tokens_estimated: bool = True
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+
+
+class HealthResponse(BaseModel):
+    status: str
+    provider: str
+
+
+class ReadyResponse(BaseModel):
+    status: str  # "ok" or "degraded"
+    provider: str
+    retrieval_available: bool
+
+
+class AdminDocRequest(BaseModel):
+    filename: str
+    content: str
+
+    @field_validator("filename")
+    @classmethod
+    def filename_must_be_a_plain_markdown_file(cls, value: str) -> str:
+        if (
+            not value.endswith(".md")
+            or "/" in value
+            or "\\" in value
+            or value.startswith(".")
+        ):
+            raise ValueError("filename must be a plain .md file name")
+        return value
+
+
+# ---------------------------------------------------------------------------
+# LLM providers: one interface, two implementations. Retries only cover
+# transient provider errors (429 / 5xx); a 400 from the provider is
+# returned as-is, retrying it would never help.
+# ---------------------------------------------------------------------------
+
+
+class LLMProvider(Protocol):
+    name: str
+
+    def generate(self, system_prompt: str, question: str) -> str: ...
+
+
+def _retryable(status: int | None) -> bool:
+    return status in (429, 500, 502, 503, 504)
+
+
+def _backoff_sleep(attempt: int) -> None:
+    time.sleep(min(2**attempt, 8))
+
+
+class OpenAIProvider:
+    name = f"openai:{settings.openai_model}"
+
+    def __init__(self) -> None:
+        self._client = OpenAI(timeout=settings.llm_timeout_seconds)
+
+    def generate(self, system_prompt: str, question: str) -> str:
+        text, _, _, _ = self.generate_with_usage(system_prompt, question)
+        return text
+
+    def generate_with_usage(
+        self, system_prompt: str, question: str
+    ) -> tuple[str, int, int, bool]:
+        """Return (text, tokens_in, tokens_out, tokens_are_estimated).
+        Token counts come from the provider's usage object when present,
+        otherwise from the len/4 estimator (flagged estimated=True)."""
+        last_error: Exception | None = None
+        for attempt in range(settings.llm_max_retries):
+            try:
+                resp = self._client.chat.completions.create(
+                    model=settings.openai_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": question},
+                    ],
+                )
+                usage = getattr(resp, "usage", None)
+                if usage is not None:
+                    return (
+                        resp.choices[0].message.content or "",
+                        int(usage.prompt_tokens or 0),
+                        int(usage.completion_tokens or 0),
+                        False,
+                    )
+                text = resp.choices[0].message.content or ""
+                return (
+                    text,
+                    estimate_tokens(system_prompt + question),
+                    estimate_tokens(text),
+                    True,
+                )
+            except Exception as exc:  # noqa: BLE001 - mapped below
+                last_error = exc
+                status = getattr(exc, "status_code", None)
+                logger.warning("openai error attempt=%d status=%s", attempt, status)
+                if not _retryable(status):
+                    break
+                _backoff_sleep(attempt)
+        raise HTTPException(
+            status_code=502, detail=f"LLM provider error: {last_error}"
+        )
+
+
+class GeminiProvider:
+    name = f"gemini:{settings.gemini_model}"
+
+    def generate(self, system_prompt: str, question: str) -> str:
+        text, _, _, _ = self.generate_with_usage(system_prompt, question)
+        return text
+
+    def generate_with_usage(
+        self, system_prompt: str, question: str
+    ) -> tuple[str, int, int, bool]:
+        """Return (text, tokens_in, tokens_out, tokens_are_estimated).
+        Gemini's REST response carries ``usageMetadata`` with real
+        counts; when it is absent, fall back to the len/4 estimator
+        (flagged estimated=True)."""
+        body = json.dumps(
+            {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": f"{system_prompt}\n\n{question}"}
+                        ]
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        last_error: Exception | None = None
+        for attempt in range(settings.llm_max_retries):
+            req = urllib.request.Request(GEMINI_URL, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("x-goog-api-key", settings.gemini_api_key or "")
+            try:
+                with urllib.request.urlopen(req, timeout=settings.llm_timeout_seconds) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                detail = exc.read().decode("utf-8", errors="replace")
+                logger.warning(
+                    "gemini error attempt=%d status=%s", attempt, exc.code
+                )
+                if not _retryable(exc.code):
+                    raise HTTPException(
+                        status_code=502, detail=f"Gemini error {exc.code}: {detail}"
+                    ) from exc
+                _backoff_sleep(attempt)
+                continue
+            except Exception as exc:  # noqa: BLE001 - network error, retry
+                last_error = exc
+                logger.warning("gemini network error attempt=%d: %s", attempt, exc)
+                _backoff_sleep(attempt)
+                continue
+            candidates = data.get("candidates", [])
+            if not candidates:
+                raise HTTPException(
+                    status_code=502, detail=f"Gemini returned empty: {data}"
+                )
+            parts = candidates[0].get("content", {}).get("parts", [])
+            text = "".join(p.get("text", "") for p in parts)
+            usage = data.get("usageMetadata") or {}
+            if usage.get("promptTokenCount") is not None:
+                return (
+                    text,
+                    int(usage.get("promptTokenCount", 0)),
+                    int(usage.get("candidatesTokenCount", 0)),
+                    False,
+                )
+            return (
+                text,
+                estimate_tokens(system_prompt + question),
+                estimate_tokens(text),
+                True,
+            )
+        raise HTTPException(status_code=502, detail=f"LLM provider error: {last_error}")
+
+
+def get_llm_provider() -> LLMProvider:
+    """Resolve the provider. Called lazily inside /chat, not as a
+    dependency, so order-lookup questions work without a key."""
+    if settings.openai_api_key:
+        return OpenAIProvider()
+    if settings.gemini_api_key:
+        return GeminiProvider()
+    raise HTTPException(
+        status_code=500,
+        detail="No OPENAI_API_KEY or GEMINI_API_KEY in .env",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Retrieval: hybrid vector (Chroma) + lexical (BM25), fused by
+# reciprocal rank fusion. Imported lazily so the API boots and serves
+# /health even on a machine without chromadb installed.
+#
+# Why hybrid: vector search alone mis-ranks similar product names —
+# "How much is the Allpa 35L Travel Pack - Del Dia?" retrieved the
+# Tasra Del Día chunk, because embeddings blur the name tokens. BM25
+# ranks exact name tokens, and the fusion keeps the vector side's
+# paraphrase tolerance. The offline eval (scripts/eval.py) runs the
+# BM25 half of this same code, so its numbers measure the real
+# lexical path instead of a throwaway keyword stand-in.
+# ---------------------------------------------------------------------------
+
+# Stopwords carry no topical signal for lexical retrieval. Without
+# them a question like "If I buy just the Crew Sweater, do I get free
+# shipping?" ranks on "just" (rare in the KB, so high rarity weight)
+# and "the"/"get" (policy boilerplate) above the shipping-policy
+# chunk that actually answers it. (Same list as the sibling repo's
+# BM25 retriever.)
+_RETRIEVAL_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "if", "of", "to", "in", "on", "at", "by", "for", "with", "from", "as", "is", "am", "are", "was", "were", "be", "been", "being", "do", "does", "did", "doing", "have", "has", "had", "having", "can", "could", "will", "would", "should", "may", "might", "must", "shall", "you", "your", "yours", "we", "our", "ours", "they", "their", "them", "he", "she", "it", "its", "this", "that", "these", "those", "there", "here", "what", "when", "where", "which", "who", "whom", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "just", "also", "then", "once", "about", "into", "over", "under", "after", "before", "between", "through", "during", "against", "per", "via", "get",
+}
+
+
+def fold_accents(text: str) -> str:
+    """Strip accents so "Del Dia" matches "Del Día": the ASCII-only
+    tokenizer would otherwise split "Día" into "d" + "a"."""
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
+
+def tokenize(text: str) -> list[str]:
+    """Accent-folded lowercase alphanumeric tokens (>= 3 chars),
+    stopwords dropped. Shared by BM25 and the eval's coverage check."""
+    return [
+        t
+        for t in re.findall(r"[a-z0-9]+", fold_accents(text).lower())
+        if len(t) >= 3 and t not in _RETRIEVAL_STOPWORDS
+    ]
+
+
+def heading_tokens(text: str) -> list[str]:
+    """Tokens of a chunk's "## " heading lines — the product name or
+    policy section title. A question naming a product should rank
+    that product's own chunk first."""
+    return tokenize("\n".join(line for line in text.split("\n") if line.startswith("## ")))
+
+
+class BM25Index:
+    """Lexical retrieval over the chunked KB (rank_bm25).
+
+    Two signals beyond plain BM25, both calibrated on the 34-case
+    eval (scripts/eval.py):
+    - a chunk's "## " heading tokens count HEADING_REPEATS times
+      (BM25F-style): the heading is the chunk's identity, and a
+      question naming it should rank it first;
+    - when the question names a catalog product, the chunk whose
+      heading IS that product gets +NAME_BOOST. Plain BM25 ranks the
+      wrong product for "How much is the Allpa 35L Travel Pack -
+      Del Dia?": the rare variant tokens "del"/"dia" outweigh the
+      product name itself, so the Tasra Del Día chunk outranks the
+      Allpa 35L chunk. The boost is a fact from data/products.json,
+      never invented.
+    """
+
+    HEADING_REPEATS = 2
+    NAME_BOOST = 10.0
+
+    def __init__(self, chunks: list[RetrievedChunk]) -> None:
+        self.chunks = list(chunks)
+        self._bm25 = None
+        if not chunks:
+            return
+        try:
+            from rank_bm25 import BM25Okapi  # type: ignore[import-untyped]
+        except ImportError:
+            logger.warning("rank_bm25 not installed, BM25 retrieval disabled")
+            return
+        self._bm25 = BM25Okapi([self._doc_tokens(c.text) for c in chunks])
+
+    @classmethod
+    def _doc_tokens(cls, text: str) -> list[str]:
+        return tokenize(text) + heading_tokens(text) * cls.HEADING_REPEATS
+
+    def available(self) -> bool:
+        return self._bm25 is not None
+
+    def search(
+        self,
+        question: str,
+        top_k: int,
+        product_names: tuple[str, ...] = (),
+    ) -> RetrievalResult:
+        if self._bm25 is None:
+            return RetrievalResult(chunks=[], best_bm25_score=0.0)
+        query_tokens = tokenize(question)
+        if not query_tokens:
+            return RetrievalResult(chunks=[], best_bm25_score=0.0)
+        scores = [float(s) for s in self._bm25.get_scores(query_tokens)]
+        if product_names:
+            folded_names = [fold_accents(n).lower() for n in product_names]
+            for i, chunk in enumerate(self.chunks):
+                heading = fold_accents(
+                    "\n".join(
+                        line
+                        for line in chunk.text.split("\n")
+                        if line.startswith("## ")
+                    )
+                ).lower()
+                if heading and any(name in heading for name in folded_names):
+                    scores[i] += self.NAME_BOOST
+        order = sorted(range(len(scores)), key=lambda i: -scores[i])
+        best = scores[order[0]] if order else 0.0
+        ranked = [
+            RetrievedChunk(
+                source=self.chunks[i].source,
+                chunk_index=self.chunks[i].chunk_index,
+                text=self.chunks[i].text,
+                score=scores[i],
+                bm25_score=scores[i],
+            )
+            for i in order[:top_k]
+            if scores[i] > 0
+        ]
+        return RetrievalResult(chunks=ranked, best_bm25_score=best)
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: list[list[RetrievedChunk]], k: int = 60
+) -> dict[tuple[str, int], float]:
+    """Fuse ranked lists from different retrievers by rank, not score:
+    vector distances and BM25 scores live in different units and must
+    never be added raw. A chunk ranked #1 by both sides scores
+    2/(k+1); #1 by one side only, half that. k=60 is the standard
+    RRF constant (Cormack et al., 2009)."""
+    fused: dict[tuple[str, int], float] = {}
+    for ranked in ranked_lists:
+        for rank, chunk in enumerate(ranked, start=1):
+            key = (chunk.source, chunk.chunk_index)
+            fused[key] = fused.get(key, 0.0) + 1.0 / (k + rank)
+    return fused
+
+
+# Candidates each side contributes to the fusion; the fused top-k is
+# settings.retrieval_top_k. 10 is plenty for a 92-chunk KB and keeps
+# the fusion cheap.
+_FUSION_CANDIDATE_K = 10
+
+
+@dataclass
+class RetrievedChunk:
+    source: str
+    chunk_index: int
+    text: str
+    # Fused RRF score (live) or raw BM25 score (BM25-only path).
+    score: float = 0.0
+    # Raw BM25 score of this chunk for the question; 0.0 when the
+    # chunk came from the vector side only.
+    bm25_score: float = 0.0
+
+
+@dataclass
+class RetrievalResult:
+    chunks: list[RetrievedChunk]
+    # Best raw BM25 score over the whole corpus for this question —
+    # the absolute relevance signal the threshold reads. A question
+    # with no topical overlap scores ~0; covered questions in the
+    # 34-case eval score >= 4.58 (see Settings.retrieval_min_bm25_score).
+    best_bm25_score: float = 0.0
+
+
+class ChromaRetriever:
+    def __init__(self, settings_: Settings) -> None:
+        self._settings = settings_
+        self._collection = None
+        self._bm25_index: BM25Index | None = None
+        self._bm25_count: int | None = None
+
+    def _get_collection(self):
+        if self._collection is not None:
+            return self._collection
+        import chromadb
+
+        client = chromadb.PersistentClient(path=self._settings.chroma_path)
+        self._collection = client.get_or_create_collection(
+            self._settings.chroma_collection
+        )
+        return self._collection
+
+    def available(self) -> bool:
+        try:
+            return self._get_collection().count() > 0
+        except Exception:  # noqa: BLE001 - retrieval is best-effort
+            return False
+
+    def _get_bm25_index(self) -> BM25Index | None:
+        """Lexical index over the same chunks the vector store holds,
+        so both sides always rank the same corpus. Rebuilt when the
+        collection size changes; /admin/docs invalidates it explicitly
+        after re-indexing (a replace keeps the count)."""
+        try:
+            collection = self._get_collection()
+            count = collection.count()
+        except Exception:  # noqa: BLE001 - retrieval is best-effort
+            return None
+        if self._bm25_index is None or self._bm25_count != count:
+            try:
+                stored = collection.get()
+            except Exception:
+                logger.exception("bm25 corpus read failed")
+                return None
+            documents = stored.get("documents") or []
+            metadatas = stored.get("metadatas") or []
+            chunks = [
+                RetrievedChunk(
+                    source=str((meta or {}).get("source", "docs")),
+                    chunk_index=int((meta or {}).get("chunk_index", 0)),
+                    text=doc,
+                )
+                for doc, meta in zip(documents, metadatas)
+            ]
+            self._bm25_index = BM25Index(chunks)
+            self._bm25_count = count
+        return self._bm25_index
+
+    def invalidate_bm25(self) -> None:
+        """Drop the cached lexical index — call after re-indexing docs."""
+        self._bm25_index = None
+        self._bm25_count = None
+
+    def retrieve(
+        self, question: str, product_names: tuple[str, ...] = ()
+    ) -> RetrievalResult:
+        """Hybrid retrieval: vector top-k and BM25 top-k, fused by RRF
+        into settings.retrieval_top_k chunks. Either side may fail
+        (no embedding key, empty collection, missing rank_bm25) — the
+        other side still answers, and an empty result means "nothing
+        in the KB covers this", never an error."""
+        vector_ranked: list[RetrievedChunk] = []
+        try:
+            collection = self._get_collection()
+            count = collection.count()
+            if count > 0:
+                query_embedding = embed_text(question)
+                results = collection.query(
+                    query_embeddings=[query_embedding],
+                    n_results=min(_FUSION_CANDIDATE_K, count),
+                    include=["documents", "metadatas", "distances"],
+                )
+                documents = (results.get("documents") or [[]])[0]
+                metadatas = (results.get("metadatas") or [[]])[0]
+                for doc, meta in zip(documents, metadatas):
+                    meta = meta or {}
+                    vector_ranked.append(
+                        RetrievedChunk(
+                            source=str(meta.get("source", "docs")),
+                            chunk_index=int(meta.get("chunk_index", 0)),
+                            text=doc,
+                        )
+                    )
+        except Exception:
+            logger.exception("vector retrieval failed, continuing with BM25 only")
+        bm25_result = RetrievalResult(chunks=[], best_bm25_score=0.0)
+        bm25_index = self._get_bm25_index()
+        if bm25_index is not None:
+            try:
+                bm25_result = bm25_index.search(
+                    question, _FUSION_CANDIDATE_K, product_names
+                )
+            except Exception:
+                logger.exception("bm25 retrieval failed")
+        if not vector_ranked and not bm25_result.chunks:
+            return RetrievalResult(
+                chunks=[], best_bm25_score=bm25_result.best_bm25_score
+            )
+        fused = reciprocal_rank_fusion([vector_ranked, bm25_result.chunks])
+        by_key = {
+            (c.source, c.chunk_index): c
+            for c in vector_ranked + bm25_result.chunks
+        }
+        bm25_by_key = {
+            (c.source, c.chunk_index): c.bm25_score for c in bm25_result.chunks
+        }
+        ranked_keys = sorted(fused, key=lambda key: -fused[key])[
+            : self._settings.retrieval_top_k
+        ]
+        chunks = [
+            RetrievedChunk(
+                source=key[0],
+                chunk_index=key[1],
+                text=by_key[key].text,
+                score=fused[key],
+                bm25_score=bm25_by_key.get(key, 0.0),
+            )
+            for key in ranked_keys
+        ]
+        return RetrievalResult(chunks=chunks, best_bm25_score=bm25_result.best_bm25_score)
+
+
+def embed_text(text: str) -> list[float]:
+    """Embed one text with the same provider priority as /chat.
+
+    Gemini: gemini-embedding-001 via REST. OpenAI: text-embedding-3-small.
+    """
+    if settings.gemini_api_key:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{settings.gemini_embedding_model}:embedContent"
+        )
+        body = json.dumps(
+            {
+                "model": f"models/{settings.gemini_embedding_model}",
+                "content": {"parts": [{"text": text}]},
+            }
+        ).encode("utf-8")
+        # Transient provider errors (429 / 5xx) are retried, like the
+        # chat provider does — ingest makes one call per chunk, and the
+        # free tier rate-limits bursts. A 400 is not retried.
+        for attempt in range(settings.llm_max_retries):
+            req = urllib.request.Request(url, data=body, method="POST")
+            req.add_header("Content-Type", "application/json")
+            req.add_header("x-goog-api-key", settings.gemini_api_key)
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if not _retryable(exc.code) or attempt == settings.llm_max_retries - 1:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Gemini embedding error {exc.code}",
+                    ) from exc
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    wait = float(retry_after) if retry_after else min(2**attempt, 8)
+                except ValueError:
+                    wait = min(2**attempt, 8)
+                logger.warning(
+                    "gemini embedding error attempt=%d status=%s, retry in %.0fs",
+                    attempt, exc.code, wait,
+                )
+                time.sleep(wait)
+                continue
+            return [float(v) for v in data["embedding"]["values"]]
+        raise HTTPException(status_code=502, detail="Gemini embedding error")
+    if settings.openai_api_key:
+        client = OpenAI(timeout=settings.llm_timeout_seconds)
+        resp = client.embeddings.create(
+            model="text-embedding-3-small", input=text
+        )
+        return [float(v) for v in resp.data[0].embedding]
+    raise HTTPException(
+        status_code=500,
+        detail="No OPENAI_API_KEY or GEMINI_API_KEY in .env",
+    )
+
+
+_retriever: ChromaRetriever | None = None
+
+
+def get_retriever() -> ChromaRetriever:
+    """FastAPI dependency — tests override this with a fake retriever."""
+    global _retriever
+    if _retriever is None:
+        _retriever = ChromaRetriever(settings)
+    return _retriever
+
+
+# ---------------------------------------------------------------------------
+# Shop data: the source of truth for orders and products. Loaded from
+# data/*.json by default. This repo serves the local snapshot only —
+# the live Shopify Admin API client lives in the sibling repo
+# shopify-support-agent (app/shopify_admin.py) and is not included
+# here; without it the app serves these local files and says so,
+# never pretending to be live.
+# ---------------------------------------------------------------------------
+
+_shop_data: dict[str, Any] = {}
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_shop_data(data_dir: str | None = None) -> dict[str, Any]:
+    """Load (and cache) the shop data. Tests reset the cache via
+    ``main._shop_data.clear()`` after pointing settings at a temp dir."""
+    global _shop_data
+    if _shop_data:
+        return _shop_data
+    base = Path(data_dir or settings.data_dir)
+    products = _load_json(base / "products.json")
+    orders = _load_json(base / "orders.json")
+    _shop_data = {
+        "shop": products.get("shop", {}),
+        "products": products.get("products", []),
+        "orders": {o["id"]: o for o in orders.get("orders", [])},
+    }
+    return _shop_data
+
+
+def get_order(order_id: str) -> OrderInfo | None:
+    data = load_shop_data()
+    raw = data["orders"].get(str(order_id))
+    if raw is None:
+        return None
+    return OrderInfo(**raw)
+
+
+def find_products(text: str) -> list[ProductCard]:
+    """Products whose name appears in the given text (question or
+    retrieved chunks). Used to attach product cards to a chat answer."""
+    data = load_shop_data()
+    haystack = text.lower()
+    found: list[ProductCard] = []
+    for p in data["products"]:
+        name = p["name"].lower()
+        # Match on the full name or its distinctive first words
+        # ("trailhead hiking backpack", "ridgeLine waterproof jacket").
+        short = " ".join(name.split()[:3])
+        if name in haystack or short in haystack:
+            found.append(ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")}))
+    return found[:3]
+
+
+_ORDER_PATTERNS = [
+    re.compile(r"#(\d{3,})"),
+    re.compile(r"\border\s*#?\s*(\d{3,})", re.IGNORECASE),
+]
+
+
+def extract_order_id(question: str) -> str | None:
+    """Return the order id mentioned in the question, if any."""
+    for pattern in _ORDER_PATTERNS:
+        match = pattern.search(question)
+        if match:
+            return match.group(1)
+    return None
+
+
+def order_answer(order: OrderInfo) -> str:
+    """Deterministic answer built from the order record only — the LLM
+    is never asked to state an order status."""
+    items = ", ".join(f"{i.qty}x {i.name}" for i in order.items)
+    status_text = {
+        "processing": "is being prepared",
+        "shipped": "has shipped",
+        "out_for_delivery": "is out for delivery today",
+        "delivered": "was delivered",
+        "cancelled": "was cancelled",
+    }.get(order.status, f"is {order.status}")
+    parts = [
+        f"Order #{order.id} ({items}) {status_text}.",
+    ]
+    if order.status == "delivered" and order.delivered_date:
+        parts.append(f"It was delivered on {order.delivered_date}.")
+    if order.status in ("shipped", "out_for_delivery") and order.estimated_delivery:
+        parts.append(f"Estimated delivery: {order.estimated_delivery}.")
+    if order.status == "processing" and order.estimated_delivery:
+        parts.append(f"Estimated delivery: {order.estimated_delivery}.")
+    if order.tracking_number and order.carrier:
+        parts.append(
+            f"Tracking: {order.carrier} {order.tracking_number}."
+        )
+    if order.status == "cancelled":
+        parts.append(
+            "If this was a mistake, contact Cotopaxi (see cotopaxi.com) "
+            "and place the order again — orders cannot be edited once placed."
+        )
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# App: request id, rate limit, CORS, error handling.
+# ---------------------------------------------------------------------------
+
+app = FastAPI(title="agent-observability", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request_id_var.set(request_id)
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
+
+
+_rate_lock = threading.Lock()
+_rate_hits: dict[str, list[float]] = {}
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    if request.url.path != "/chat":
+        return await call_next(request)
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(client_ip, []) if now - t < 60]
+        if len(hits) >= settings.rate_limit_per_minute:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests, try again in a minute."},
+                headers={"Retry-After": "60"},
+            )
+        hits.append(now)
+        _rate_hits[client_ip] = hits
+    return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("unhandled error path=%s", request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "internal error", "request_id": request_id_var.get()},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+
+
+@app.get("/health", response_model=HealthResponse)
+def health():
+    """Liveness only: the process is up. No dependency is checked here."""
+    return HealthResponse(status="ok", provider=settings.provider_name)
+
+
+@app.get("/ready", response_model=ReadyResponse)
+def ready(retriever: ChromaRetriever = Depends(get_retriever)):  # noqa: B008
+    """Readiness: can this instance actually answer a question?"""
+    retrieval_available = retriever.available()
+    status = "ok" if settings.llm_configured else "degraded"
+    return ReadyResponse(
+        status=status,
+        provider=settings.provider_name,
+        retrieval_available=retrieval_available,
+    )
+
+
+@app.get("/orders/{order_id}", response_model=OrderInfo)
+def get_order_endpoint(order_id: str):
+    """Look up one order by id. 404 when the order does not exist."""
+    order = get_order(order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail=f"Order #{order_id} not found")
+    return order
+
+
+@app.get("/products", response_model=list[ProductCard])
+def list_products():
+    """The shop catalog (name, price, availability, variants)."""
+    return [ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")}) for p in load_shop_data()["products"]]
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(
+    payload: ChatRequest,
+    retriever: ChromaRetriever = Depends(get_retriever),  # noqa: B008
+):
+    started = time.time()
+    question = payload.question.strip()
+    prompt_version = payload.prompt_version or settings.prompt_version
+    trace = Trace(
+        request_id=request_id_var.get(),
+        question=question,
+        prompt_version=prompt_version,
+    )
+    if not question:
+        trace.status = "error"
+        trace.answer = "question is empty"
+        _finalize_trace(trace, started)
+        raise HTTPException(status_code=400, detail="question is empty")
+    if len(question) > settings.max_question_length:
+        trace.status = "error"
+        trace.answer = "question too long"
+        _finalize_trace(trace, started)
+        raise HTTPException(
+            status_code=400,
+            detail=f"question longer than {settings.max_question_length} chars",
+        )
+
+    # 1) Order lookup first — deterministic, no LLM involved, works
+    #    even when no API key is configured.
+    order_id = extract_order_id(question)
+    if order_id is not None:
+        with SpanTimer(
+            trace, "tool_call", {"tool": "order_lookup", "order_id": order_id}
+        ) as span:
+            order = get_order(order_id)
+            span.attributes["found"] = order is not None
+        trace.model = "order-lookup"
+        if order is None:
+            trace.status = "not_found"
+            trace.answer = (
+                f"I couldn't find order #{order_id}. Please double-check "
+                "the order number from your confirmation email, or contact "
+                "Cotopaxi (see cotopaxi.com) and we will look it up."
+            )
+            _finalize_trace(trace, started)
+            return ChatResponse(
+                answer=trace.answer,
+                citations=[],
+                model="order-lookup",
+                retrieved=False,
+                order=None,
+                trace_id=trace.trace_id,
+                prompt_version=prompt_version,
+                tokens_in=0,
+                tokens_out=0,
+                tokens_estimated=True,
+                cost_usd=0.0,
+                latency_ms=trace.latency_ms,
+            )
+        answer = order_answer(order)
+        trace.status = "ok"
+        trace.answer = answer
+        _finalize_trace(trace, started)
+        return ChatResponse(
+            answer=answer,
+            citations=[
+                Citation(source=f"orders/{order.id}", chunk=0, text=answer)
+            ],
+            model="order-lookup",
+            retrieved=True,
+            order=order,
+            trace_id=trace.trace_id,
+            prompt_version=prompt_version,
+            tokens_in=0,
+            tokens_out=0,
+            tokens_estimated=True,
+            cost_usd=0.0,
+            latency_ms=trace.latency_ms,
+        )
+
+    # 2) RAG path — needs an LLM key.
+    try:
+        provider = get_llm_provider()
+    except HTTPException as exc:
+        trace.status = "error"
+        trace.answer = f"LLM provider not configured: {exc.detail}"
+        trace.model = "none"
+        _finalize_trace(trace, started)
+        raise
+    trace.model = provider.name
+    matched = find_products(question)
+    with SpanTimer(trace, "retrieve") as span:
+        result = retriever.retrieve(
+            question, product_names=tuple(p.name for p in matched)
+        )
+        span.attributes = {
+            "top_k": settings.retrieval_top_k,
+            "best_bm25_score": round(result.best_bm25_score, 2),
+            "chunks": [
+                {
+                    "source": c.source,
+                    "chunk": c.chunk_index,
+                    "score": round(c.score, 4),
+                    "bm25_score": round(c.bm25_score, 2),
+                }
+                for c in result.chunks
+            ],
+            "products_named": [p.name for p in matched],
+        }
+    chunks = result.chunks
+    retrieved = bool(chunks)
+    # Relevance threshold (guardrail span): when no chunk matches the
+    # question lexically and no catalog product is named, refuse
+    # deterministically instead of asking the LLM to answer from weak
+    # chunks. Default 3.0: covered questions in the 34-case eval score
+    # >= 4.58, no-coverage questions <= 2.48.
+    below_threshold = (
+        not matched
+        and result.best_bm25_score < settings.retrieval_min_bm25_score
+    )
+    with SpanTimer(
+        trace,
+        "guardrail",
+        {
+            "check": "relevance_threshold",
+            "threshold": settings.retrieval_min_bm25_score,
+            "best_bm25_score": round(result.best_bm25_score, 2),
+            "products_named": len(matched),
+            "decision": "refuse" if below_threshold else "pass",
+        },
+    ):
+        pass
+    if below_threshold:
+        logger.info(
+            "below relevance threshold (best_bm25=%.2f), refusing",
+            result.best_bm25_score,
+        )
+        trace.status = "refused"
+        trace.answer = REFUSAL_SENTENCE
+        _finalize_trace(trace, started)
+        return ChatResponse(
+            answer=REFUSAL_SENTENCE,
+            citations=[],
+            model=provider.name,
+            retrieved=False,
+            products=[],
+            trace_id=trace.trace_id,
+            prompt_version=prompt_version,
+            tokens_in=0,
+            tokens_out=0,
+            tokens_estimated=True,
+            cost_usd=0.0,
+            latency_ms=trace.latency_ms,
+        )
+    catalog_block = ""
+    if matched:
+        lines = "\n".join(
+            f"- {p.name}: ${p.price:.2f} — "
+            f"{'in stock' if p.in_stock else 'out of stock'}"
+            for p in matched
+        )
+        catalog_block = (
+            "\n\nCatalog products named in the question "
+            "(price and stock from data/products.json):\n" + lines
+        )
+    if retrieved:
+        context = "\n\n".join(
+            f"[{c.source} chunk {c.chunk_index}]\n{c.text}" for c in chunks
+        )
+        system_prompt = build_system_prompt(prompt_version, catalog_block, context)
+    else:
+        logger.info("no retrieval context, answering from LLM only")
+        system_prompt = build_system_prompt(prompt_version, catalog_block, "")
+
+    try:
+        with SpanTimer(
+            trace,
+            "llm",
+            {"model": provider.name, "prompt_version": prompt_version},
+        ) as span:
+            answer, tokens_in, tokens_out, estimated = _generate_with_usage(
+                provider, system_prompt, question
+            )
+            span.attributes.update(
+                {
+                    "tokens_in": tokens_in,
+                    "tokens_out": tokens_out,
+                    "tokens_estimated": estimated,
+                    "prompt_chars": len(system_prompt),
+                }
+            )
+    except HTTPException:
+        trace.status = "error"
+        trace.answer = "LLM provider error"
+        _finalize_trace(trace, started)
+        raise
+    trace.status = "ok"
+    trace.answer = answer
+    trace.tokens_in = tokens_in
+    trace.tokens_out = tokens_out
+    trace.tokens_estimated = estimated
+    search_text = question + "\n" + "\n".join(c.text for c in chunks)
+    _finalize_trace(trace, started)
+    return ChatResponse(
+        answer=answer,
+        citations=[
+            Citation(source=c.source, chunk=c.chunk_index, text=c.text)
+            for c in chunks
+        ],
+        model=provider.name,
+        retrieved=retrieved,
+        products=find_products(search_text),
+        trace_id=trace.trace_id,
+        prompt_version=prompt_version,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        tokens_estimated=estimated,
+        cost_usd=trace.cost_usd,
+        latency_ms=trace.latency_ms,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Observability routes
+# ---------------------------------------------------------------------------
+
+
+@app.get("/traces")
+def list_traces(limit: int = 50):
+    """Most recent traces (newest first), each with its spans."""
+    return {"traces": get_trace_store().list_traces(limit=max(1, min(limit, 200)))}
+
+
+@app.get("/traces/{trace_id}")
+def get_trace(trace_id: str):
+    """One trace with all its spans. 404 when unknown."""
+    trace = get_trace_store().get_trace(trace_id)
+    if trace is None:
+        raise HTTPException(status_code=404, detail=f"Trace {trace_id} not found")
+    return trace
+
+
+@app.get("/metrics")
+def metrics():
+    """Aggregate token / cost / latency numbers over all stored traces,
+    plus the latest eval runs for the dashboard's score-over-time."""
+    store = get_trace_store()
+    data = store.metrics()
+    data["eval_runs"] = [
+        {
+            "run_id": r["run_id"],
+            "started_at": r["started_at"],
+            "mode": r["mode"],
+            "model": r["model"],
+            "prompt_version": r["prompt_version"],
+            "total": r["total"],
+            "passed": r["passed"],
+            "accuracy": r["accuracy"],
+            "judge_passed": r["judge_passed"],
+            "judge_total": r["judge_total"],
+        }
+        for r in store.list_eval_runs(limit=10)
+    ]
+    data["langfuse_enabled"] = get_langfuse_exporter().enabled
+    data["prompt_versions"] = list_versions()
+    return data
+
+
+@app.get("/export/traces")
+def export_traces(limit: int = 200):
+    """Download stored traces as JSONL in Langfuse ingestion-API
+    format (one event per line: trace-create + span-create). The same
+    file can be replayed into Langfuse Cloud — see README."""
+    store = get_trace_store()
+    rows = store.list_traces(limit=max(1, min(limit, 1000)))
+    traces = []
+    for row in rows:
+        spans = [Span(name=s["name"], started_at=s["started_at"],
+                      duration_ms=s["duration_ms"], attributes=s["attributes"])
+                 for s in row.get("spans", [])]
+        traces.append(Trace(
+            trace_id=row["trace_id"], request_id=row.get("request_id", ""),
+            question=row.get("question", ""), answer=row.get("answer", ""),
+            model=row.get("model", ""), prompt_version=row.get("prompt_version", ""),
+            status=row.get("status", ""), tokens_in=row.get("tokens_in", 0),
+            tokens_out=row.get("tokens_out", 0),
+            tokens_estimated=bool(row.get("tokens_estimated", True)),
+            cost_usd=row.get("cost_usd", 0.0), latency_ms=row.get("latency_ms", 0.0),
+            created_at=row.get("created_at", 0.0), spans=spans,
+        ))
+    import io
+
+    buf = io.StringIO()
+    for trace in traces:
+        for event in trace_to_langfuse_events(trace):
+            buf.write(json.dumps(event, ensure_ascii=False) + "\n")
+    return JSONResponse(
+        content={"events": buf.getvalue(), "trace_count": len(traces)},
+    )
+
+
+@app.get("/prompts")
+def list_prompts():
+    """The versioned prompt registry (versions + descriptions)."""
+    return {"default": DEFAULT_PROMPT_VERSION, "versions": list_versions()}
+
+
+def _dashboard_html(m: dict[str, Any], traces: list[dict[str, Any]]) -> str:
+    """Server-rendered dashboard. No build step, no JS framework:
+    plain HTML + a little inline CSS, readable with curl."""
+    lat = m["latency_ms"]
+    fmt_lat = lambda v: f"{v:.0f} ms" if v is not None else "—"
+    eval_rows = ""
+    for r in m.get("eval_runs", []):
+        eval_rows += (
+            f"<tr><td>{r['run_id']}</td><td>{r['mode']}</td>"
+            f"<td>{r['prompt_version']}</td>"
+            f"<td>{r['passed']}/{r['total']} ({100 * r['accuracy']:.0f}%)</td>"
+            f"<td>{r['judge_passed']}/{r['judge_total']} judge</td></tr>"
+        )
+    trace_rows = ""
+    for t in traces:
+        spans = "".join(
+            f"<li><b>{s['name']}</b> — {s['duration_ms']:.0f} ms"
+            f"<br><small>{_html_escape(json.dumps(s['attributes'], ensure_ascii=False)[:400])}</small></li>"
+            for s in t.get("spans", [])
+        )
+        trace_rows += (
+            f"<details><summary><code>{t['trace_id'][:12]}</code> "
+            f"[{t['status']}] {t.get('prompt_version', '')} "
+            f"{_html_escape(t.get('question', '')[:80])} — "
+            f"{t.get('latency_ms', 0):.0f} ms, "
+            f"${t.get('cost_usd', 0):.6f}, "
+            f"{t.get('tokens_in', 0)}+{t.get('tokens_out', 0)} tokens"
+            f"{' (est.)' if t.get('tokens_estimated') else ''}"
+            f"</summary><p>{_html_escape(t.get('answer', '')[:500])}</p>"
+            f"<ul>{spans}</ul></details>"
+        )
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<title>Agent Observability — Cotopaxi support agent</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;line-height:1.5}}
+table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:.3rem .6rem;text-align:left}}
+code{{background:#f0f0f0;padding:0 .2rem}}details{{margin:.5rem 0;border:1px solid #ddd;padding:.5rem}}
+h1{{font-size:1.4rem}}</style></head><body>
+<h1>Agent Observability — Cotopaxi support agent</h1>
+<p>{m['total_requests']} requests traced · p50 latency {fmt_lat(lat['p50'])} ·
+p95 {fmt_lat(lat['p95'])} · avg cost ${m['avg_cost_usd_per_request']:.6f}/request ·
+total cost ${m['total_cost_usd']:.6f} ·
+tokens in {m['total_tokens_in']} / out {m['total_tokens_out']} ·
+Langfuse: {'enabled' if m.get('langfuse_enabled') else 'not configured (local only)'}</p>
+<h2>Eval score over time</h2>
+<table><tr><th>Run</th><th>Mode</th><th>Prompt</th><th>Score</th><th>Judge</th></tr>
+{eval_rows or '<tr><td colspan="5">No eval runs recorded yet — run scripts/eval.py</td></tr>'}</table>
+<h2>Recent traces</h2>
+{trace_rows or '<p>No traces yet — POST /chat first.</p>'}
+<p><small>Cost from public list prices ({_html_escape(str(m.get('pricing_checked', '')))}); token counts are provider-reported when available, otherwise len/4 estimates (marked "est."). Traces are stored locally in SQLite — see README for the Langfuse Cloud setup.</small></p>
+</body></html>"""
+
+
+def _html_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    """Server-rendered HTML dashboard: totals, p50/p95, cost, tokens,
+    eval score over time, recent traces with span drill-down."""
+    store = get_trace_store()
+    m = store.metrics()
+    m["eval_runs"] = [
+        {
+            "run_id": r["run_id"],
+            "started_at": r["started_at"],
+            "mode": r["mode"],
+            "model": r["model"],
+            "prompt_version": r["prompt_version"],
+            "total": r["total"],
+            "passed": r["passed"],
+            "accuracy": r["accuracy"],
+            "judge_passed": r["judge_passed"],
+            "judge_total": r["judge_total"],
+        }
+        for r in store.list_eval_runs(limit=10)
+    ]
+    m["langfuse_enabled"] = get_langfuse_exporter().enabled
+    return _dashboard_html(m, store.list_traces(limit=20))
+
+
+@app.post("/admin/docs")
+def admin_upload_doc(
+    payload: AdminDocRequest,
+    x_admin_token: str | None = Header(default=None),
+):
+    """Upload or replace one knowledge-base document and re-index it.
+
+    Body: {"filename": "shipping.md", "content": "..."}.
+    If ADMIN_TOKEN is set in the environment, the request must carry
+    header ``X-Admin-Token`` with the same value, otherwise 401.
+    Re-indexing needs an embedding key (500 without one).
+    """
+    if settings.admin_token and x_admin_token != settings.admin_token:
+        raise HTTPException(status_code=401, detail="Invalid admin token")
+
+    docs_dir = Path(settings.docs_dir)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    target = docs_dir / payload.filename
+    target.write_text(payload.content, encoding="utf-8")
+
+    # Re-index just this document: drop its old chunks, embed the new ones.
+    from ingest import chunk_documents  # lazy: ingest imports main
+
+    source = f"docs/{payload.filename}"
+    chunks = chunk_documents([(source, payload.content)])
+    collection = get_retriever()._get_collection()
+    try:
+        collection.delete(where={"source": source})
+    except Exception as exc:  # noqa: BLE001 - nothing to delete yet
+        logger.debug("No existing chunks to delete for %s: %s", source, exc)
+    embeddings = [embed_text(text) for _, _, text in chunks]
+    collection.add(
+        ids=[f"{source}-{i}" for source, i, _ in chunks],
+        documents=[text for _, _, text in chunks],
+        metadatas=[{"source": source, "chunk_index": i} for source, i, _ in chunks],
+        embeddings=embeddings,
+    )
+    logger.info("re-indexed %s (%d chunks)", source, len(chunks))
+    # The vector collection changed, so the cached BM25 index over it
+    # is stale (a replace can keep the chunk count). Drop it; the
+    # next retrieve rebuilds it from the collection.
+    get_retriever().invalidate_bm25()
+    return {"filename": payload.filename, "chunks": len(chunks), "source": source}

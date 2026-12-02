@@ -1,0 +1,13 @@
+.env
+__pycache__/
+.venv/
+venv/
+chroma_db/
+traces.db
+traces-export.jsonl
+*.pyc
+.pytest_cache/
+*.log
+.DS_Store
+.mypy_cache/
+.ruff_cache/
