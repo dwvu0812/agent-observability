@@ -1,0 +1,398 @@
+{
+  "run_id": "live_v1_20261202",
+  "started_at": 1796185739.3187888,
+  "mode": "live",
+  "model": "gemini-3.5-flash-lite",
+  "prompt_version": "v1",
+  "total": 34,
+  "passed": 34,
+  "accuracy": 1.0,
+  "judge_passed": 3,
+  "judge_total": 3,
+  "notes": "",
+  "results": [
+    {
+      "question": "Where is my order #1001?",
+      "expected": "was delivered on 2026-11-20",
+      "citation": "orders/1001",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "What is the status of order 1002?",
+      "expected": "shipped",
+      "citation": "orders/1002",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "When will order #1007 arrive?",
+      "expected": "out for delivery today",
+      "citation": "orders/1007",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Is order #1006 still coming?",
+      "expected": "was cancelled",
+      "citation": "orders/1006",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Where is my order #9999?",
+      "expected": "couldn't find order #9999",
+      "citation": null,
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How long does standard shipping take?",
+      "expected": "2-6 business days",
+      "citation": [
+        "docs/shipping.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Is shipping free?",
+      "expected": "$99",
+      "citation": [
+        "docs/shipping.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How long does shipping take to process?",
+      "expected": "1-2 days",
+      "citation": [
+        "docs/shipping.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How fast is Overnight shipping?",
+      "expected": [
+        "1st business day",
+        "1 business day"
+      ],
+      "citation": [
+        "docs/shipping.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How long do I have to return something?",
+      "expected": "60 days",
+      "citation": [
+        "docs/returns.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Do I have to pay for return shipping?",
+      "expected": "$6",
+      "citation": [
+        "docs/returns.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Can I return something in store to avoid the fee?",
+      "expected": [
+        "avoid the shipping fee",
+        "avoid the $6 shipping fee",
+        "avoid the return shipping fee",
+        "avoids the shipping fee",
+        "avoids the $6 shipping fee"
+      ],
+      "citation": [
+        "docs/returns.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How long until my refund arrives?",
+      "expected": "1-7 days",
+      "citation": [
+        "docs/returns.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Tasra 26L Travel Pack - Del Día?",
+      "expected": "$123.75",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "What sizes does the Encima Fleece Pullover - Men's come in?",
+      "expected": "S, M, L",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Is the Allpa 35L Travel Pack in stock?",
+      "expected": [
+        "out of stock",
+        "unavailable",
+        "not in stock"
+      ],
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Is the Fuego Down Hooded Jacket - Men's in stock?",
+      "expected": [
+        "out of stock",
+        "unavailable",
+        "not in stock"
+      ],
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How long does the warranty cover manufacturing defects?",
+      "expected": [
+        "lifetime",
+        "Guaranteed for Good"
+      ],
+      "citation": [
+        "docs/warranty.md",
+        "docs/faq.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How do I start a return?",
+      "expected": "returns.cotopaxi.com",
+      "citation": "docs/faq.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Do you accept Bitcoin?",
+      "expected": "don't know",
+      "citation": null,
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Coraza Suitcase - Medium Checked?",
+      "expected": "$258.75",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Is the Allpa X 1.5L Hip Pack in stock?",
+      "expected": [
+        "out of stock",
+        "unavailable",
+        "not in stock"
+      ],
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "What sizes does the Cielo Rain Jacket - Women's come in?",
+      "expected": "XXS, XS, S, M, L, XL",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Losdos Romper - Women's?",
+      "expected": "$66.00",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "If I buy just the Cotopaxi Crew Sweater - Men's, do I get free shipping?",
+      "expected": "$99",
+      "citation": [
+        "docs/shipping.md",
+        "docs/products.md"
+      ],
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "My chest measures 42 inches. What size men's jacket should I order?",
+      "expected": "41-43",
+      "citation": "docs/size-guide.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": "",
+      "judge": {
+        "verdict": "PASS",
+        "reason": "VERDICT: PASS The agent correctly provided the expected chest range of 41-43 inches."
+      }
+    },
+    {
+      "question": "How should I wash my Fuego Down Hooded Jacket?",
+      "expected": "machine wash cold",
+      "citation": "docs/care.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "Do you ship to Brazil?",
+      "expected": [
+        "not able to ship",
+        "does not currently ship to Brazil",
+        "doesn't ship to brazil",
+        "don't ship to brazil",
+        "do not ship to brazil"
+      ],
+      "citation": "docs/shipping.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": "",
+      "judge": {
+        "verdict": "PASS",
+        "reason": "VERDICT: PASS The agent's answer clearly and correctly states that they do not currently ship to Brazil."
+      }
+    },
+    {
+      "question": "Does the warranty cover pre-loved gear I bought secondhand?",
+      "expected": "pre-loved gear",
+      "citation": "docs/warranty.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Teca Fleece Scarf?",
+      "expected": "$18.00",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Quantum 99X Tent?",
+      "expected": "don't know",
+      "citation": null,
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Allpa?",
+      "expected": [
+        "50L",
+        "18L",
+        "35L",
+        "Allpa X"
+      ],
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": "",
+      "judge": {
+        "verdict": "PASS",
+        "reason": "VERDICT: PASS The answer correctly lists the Allpa products and their variants as required by the expected facts."
+      }
+    },
+    {
+      "question": "Can you book me a flight to Denver for next Friday?",
+      "expected": "don't know",
+      "citation": null,
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    },
+    {
+      "question": "How much is the Allpa 35L Travel Pack - Del Dia?",
+      "expected": "$157.50",
+      "citation": "docs/products.md",
+      "fact_ok": true,
+      "cite_ok": true,
+      "passed": true,
+      "error": ""
+    }
+  ]
+}
