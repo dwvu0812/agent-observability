@@ -1,5 +1,9 @@
 # Agent Observability — production observability for an AI support agent
 
+[![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
+
+**53 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
 > change — and how would we even know?"
