@@ -35,3 +35,33 @@ jobs:
       - name: Drift check (needs 2 runs; informational only)
         continue-on-error: true
         run: python scripts/drift.py || true
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build image
+        run: docker build -t agent-observability:ci .
+      - name: Image size
+        run: |
+          docker image inspect agent-observability:ci --format '{{.Size}}' \
+            | awk '{printf "image size: %.1f MB\n", $1/1000000}'
+      - name: Run container
+        run: docker run -d --name agent -p 8000:8000 agent-observability:ci
+      - name: Wait for /health
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fs http://127.0.0.1:8000/health; then echo; exit 0; fi
+            sleep 2
+          done
+          echo "container did not become healthy"
+          docker logs agent
+          exit 1
+      - name: Smoke check order lookup and metrics (no API key needed)
+        run: |
+          curl -fs http://127.0.0.1:8000/orders/1002
+          echo
+          curl -fs http://127.0.0.1:8000/metrics
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs agent || true
