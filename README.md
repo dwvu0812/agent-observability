@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**53 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**54 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -60,7 +60,10 @@ curl -X POST http://127.0.0.1:8000/chat \
 
 Every `/chat` response carries its `trace_id`, `prompt_version`,
 `tokens_in` / `tokens_out`, `cost_usd` and `latency_ms` — fetch the
-full trace at `GET /traces/{trace_id}`.
+full trace at `GET /traces/{trace_id}`. A decline is structured, not
+text to parse: `refused: true` (below-threshold retrieval, or the
+LLM's exact refusal sentence) with no citations or products, and the
+trace status is `refused` so `/metrics` never counts it as a success.
 
 Docker:
 
@@ -93,6 +96,7 @@ Example `/chat` response (RAG question):
   "citations": [{ "source": "docs/shipping.md", "chunk": 2, "text": "..." }],
   "model": "gemini-3.5-flash-lite",
   "retrieved": true,
+  "refused": false,
   "trace_id": "9f2c…",
   "prompt_version": "v1",
   "tokens_in": 812,
@@ -275,7 +279,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**53 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**54 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, dashboard + metrics
   endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -359,7 +363,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 53 tests: traces, cost, percentiles, dashboard, eval, drift, prompts, exporter
+tests/             # 54 tests: traces, cost, percentiles, dashboard, eval, drift, prompts, exporter
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

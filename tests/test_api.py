@@ -47,6 +47,7 @@ def test_rag_chat_creates_trace_with_all_spans(monkeypatch):
         "/chat", json={"question": "Is shipping free over $99?"}
     ).json()
     assert body["answer"] == "Free shipping over $99."
+    assert body["refused"] is False
     assert body["tokens_in"] == 800 and body["tokens_out"] == 20
     assert body["tokens_estimated"] is False
     assert body["cost_usd"] > 0
@@ -82,6 +83,8 @@ def test_refusal_creates_trace_without_llm_span(monkeypatch):
     )
     body = client.post("/chat", json={"question": "Do you accept Bitcoin?"}).json()
     assert body["answer"].startswith("I don't know")
+    assert body["refused"] is True
+    assert body["citations"] == [] and body["products"] == []
     assert body["tokens_in"] == 0 and body["cost_usd"] == 0.0
     trace = client.get(f"/traces/{body['trace_id']}").json()
     assert trace["status"] == "refused"
@@ -89,6 +92,27 @@ def test_refusal_creates_trace_without_llm_span(monkeypatch):
     assert names == ["retrieve", "guardrail"]
     assert trace["spans"][1]["attributes"]["decision"] == "refuse"
     assert provider.last_system_prompt == ""  # LLM never called
+
+
+def test_llm_refusal_is_structured_and_traced_as_refused(monkeypatch):
+    # Passes the relevance threshold, but the LLM returns the exact
+    # refusal sentence: the response must say refused=true, carry no
+    # citations/products, and the trace must count as refused - while
+    # tokens/cost stay, because the LLM call really happened.
+    provider = FakeProvider(
+        answer="I don't know \u2014 the shop documents don't cover that.",
+        tokens_in=500,
+        tokens_out=10,
+    )
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
+    body = client.post("/chat", json={"question": "Is shipping free?"}).json()
+    assert body["refused"] is True
+    assert body["citations"] == [] and body["products"] == []
+    assert body["retrieved"] is False
+    assert body["tokens_in"] == 500 and body["cost_usd"] > 0
+    trace = client.get(f"/traces/{body['trace_id']}").json()
+    assert trace["status"] == "refused"
+    assert [s["name"] for s in trace["spans"]] == ["retrieve", "guardrail", "llm"]
 
 
 def test_prompt_version_recorded_per_request(monkeypatch):

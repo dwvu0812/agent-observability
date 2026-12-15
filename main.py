@@ -341,6 +341,11 @@ class ChatResponse(BaseModel):
     citations: list[Citation] = []
     model: str
     retrieved: bool = False
+    # True when the agent declined instead of answering: below-threshold
+    # retrieval, or the LLM's exact REFUSAL_SENTENCE. A refusal always
+    # carries no citations/products, so clients never parse answer text.
+    # "Order not found" is a real answer and keeps refused=False.
+    refused: bool = False
     order: OrderInfo | None = None
     products: list[ProductCard] = []
     # Observability: every /chat response carries its trace id, so a
@@ -1255,6 +1260,7 @@ def chat(
             citations=[],
             model=provider.name,
             retrieved=False,
+            refused=True,
             products=[],
             trace_id=trace.trace_id,
             prompt_version=prompt_version,
@@ -1306,7 +1312,15 @@ def chat(
         trace.answer = "LLM provider error"
         _finalize_trace(trace, started)
         raise
-    trace.status = "ok"
+    # The LLM backstop refusal: it passed the relevance threshold but
+    # the chunks still do not cover the question. Report it
+    # structurally (refused=true, trace status "refused" so /metrics
+    # counts it as a refusal, not a success) and drop citations and
+    # products - citing documents for an answer the agent just said
+    # it does not have would mislead clients into treating the
+    # refusal as grounded. Tokens/cost stay: the LLM call happened.
+    refused = answer.strip() == REFUSAL_SENTENCE
+    trace.status = "refused" if refused else "ok"
     trace.answer = answer
     trace.tokens_in = tokens_in
     trace.tokens_out = tokens_out
@@ -1315,13 +1329,16 @@ def chat(
     _finalize_trace(trace, started)
     return ChatResponse(
         answer=answer,
-        citations=[
+        citations=[]
+        if refused
+        else [
             Citation(source=c.source, chunk=c.chunk_index, text=c.text)
             for c in chunks
         ],
         model=provider.name,
-        retrieved=retrieved,
-        products=find_products(search_text),
+        retrieved=False if refused else retrieved,
+        refused=refused,
+        products=[] if refused else find_products(search_text),
         trace_id=trace.trace_id,
         prompt_version=prompt_version,
         tokens_in=tokens_in,
