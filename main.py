@@ -50,6 +50,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,7 +59,7 @@ from typing import Any, Literal, Protocol
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from openai import OpenAI
 from pydantic import BaseModel, Field, field_validator
 
@@ -223,6 +224,10 @@ GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{settings.gemini_model}:generateContent"
 )
+GEMINI_STREAM_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{settings.gemini_model}:streamGenerateContent?alt=sse"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +291,30 @@ def _generate_with_usage(provider, system_prompt: str, question: str):
         estimate_tokens(text),
         True,
     )
+
+
+def _stream_with_usage(
+    provider, system_prompt: str, question: str
+) -> Iterator[tuple[str, Any]]:
+    """Stream a provider answer as ("token", text) events followed by
+    one ("usage", (tokens_in, tokens_out, estimated)) event.
+
+    Real providers implement generate_stream() with the same event
+    protocol, so tokens arrive as the model produces them. A provider
+    without it (test fakes, legacy generate-only) falls back to
+    chunking the finished answer by words — the client contract is
+    identical, but time-to-first-token then measures the full
+    generation, which is exactly what the trace should say."""
+    fn = getattr(provider, "generate_stream", None)
+    if callable(fn):
+        yield from fn(system_prompt, question)
+        return
+    text, tokens_in, tokens_out, estimated = _generate_with_usage(
+        provider, system_prompt, question
+    )
+    for chunk in re.findall(r"\S+\s*|\s+", text):
+        yield ("token", chunk)
+    yield ("usage", (tokens_in, tokens_out, estimated))
 
 # ---------------------------------------------------------------------------
 # API models: the contract. /chat always returns this shape, whether or
@@ -390,6 +419,11 @@ class ChatResponse(BaseModel):
     tokens_estimated: bool = True
     cost_usd: float = 0.0
     latency_ms: float = 0.0
+    # Streaming only (/chat/stream): ms from request start to the
+    # first token the client could see. None for /chat and for the
+    # deterministic paths (order lookup, threshold refusal), which
+    # emit no tokens. Also recorded on the llm span.
+    ttft_ms: float | None = None
 
 
 class HealthResponse(BaseModel):
@@ -493,6 +527,75 @@ class OpenAIProvider:
             status_code=502, detail=f"LLM provider error: {last_error}"
         )
 
+    def generate_stream(
+        self, system_prompt: str, question: str
+    ) -> Iterator[tuple[str, Any]]:
+        """Yield ("token", text) events, then one ("usage", (...)).
+
+        Retries happen only before the first token: once text has
+        reached the client, retrying would duplicate it, so a
+        mid-stream failure raises instead. Usage comes from the final
+        stream chunk (stream_options.include_usage); without it the
+        counts are estimated and flagged as such."""
+        last_error: Exception | None = None
+        for attempt in range(settings.llm_max_retries):
+            emitted = False
+            text_parts: list[str] = []
+            usage = None
+            try:
+                stream = self._client.chat.completions.create(
+                    model=settings.openai_model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": question},
+                    ],
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                for chunk in stream:
+                    if getattr(chunk, "usage", None) is not None:
+                        usage = chunk.usage
+                    choices = getattr(chunk, "choices", None) or []
+                    delta = choices[0].delta if choices else None
+                    piece = getattr(delta, "content", None) or ""
+                    if piece:
+                        emitted = True
+                        text_parts.append(piece)
+                        yield ("token", piece)
+            except Exception as exc:  # noqa: BLE001 - mapped below
+                last_error = exc
+                status = getattr(exc, "status_code", None)
+                logger.warning(
+                    "openai stream error attempt=%d status=%s emitted=%s",
+                    attempt, status, emitted,
+                )
+                if emitted or not _retryable(status):
+                    break
+                _backoff_sleep(attempt)
+                continue
+            if usage is not None:
+                yield (
+                    "usage",
+                    (
+                        int(usage.prompt_tokens or 0),
+                        int(usage.completion_tokens or 0),
+                        False,
+                    ),
+                )
+            else:
+                yield (
+                    "usage",
+                    (
+                        estimate_tokens(system_prompt + question),
+                        estimate_tokens("".join(text_parts)),
+                        True,
+                    ),
+                )
+            return
+        raise HTTPException(
+            status_code=502, detail=f"LLM provider error: {last_error}"
+        )
+
 
 class GeminiProvider:
     name = f"gemini:{settings.gemini_model}"
@@ -566,6 +669,108 @@ class GeminiProvider:
                 True,
             )
         raise HTTPException(status_code=502, detail=f"LLM provider error: {last_error}")
+
+    def generate_stream(
+        self, system_prompt: str, question: str
+    ) -> Iterator[tuple[str, Any]]:
+        """Yield ("token", text) events, then one ("usage", (...)),
+        from Gemini's streamGenerateContent SSE endpoint. Same retry
+        rule as OpenAI: only before the first token. usageMetadata is
+        cumulative, so the last one seen wins; absent, counts are
+        estimated and flagged."""
+        body = json.dumps(
+            {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": f"{system_prompt}\n\n{question}"}
+                        ]
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        last_error: Exception | None = None
+        for attempt in range(settings.llm_max_retries):
+            emitted = False
+            text_parts: list[str] = []
+            usage: dict[str, Any] = {}
+            req = urllib.request.Request(
+                GEMINI_STREAM_URL, data=body, method="POST"
+            )
+            req.add_header("Content-Type", "application/json")
+            req.add_header("x-goog-api-key", settings.gemini_api_key or "")
+            try:
+                with urllib.request.urlopen(
+                    req, timeout=settings.llm_timeout_seconds
+                ) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        try:
+                            data = json.loads(line[len("data:"):].strip())
+                        except json.JSONDecodeError:
+                            continue
+                        if data.get("usageMetadata"):
+                            usage = data["usageMetadata"]
+                        candidates = data.get("candidates", [])
+                        if not candidates:
+                            continue
+                        parts = (
+                            candidates[0].get("content", {}).get("parts", [])
+                        )
+                        piece = "".join(p.get("text", "") for p in parts)
+                        if piece:
+                            emitted = True
+                            text_parts.append(piece)
+                            yield ("token", piece)
+            except urllib.error.HTTPError as exc:
+                last_error = exc
+                detail = exc.read().decode("utf-8", errors="replace")
+                logger.warning(
+                    "gemini stream error attempt=%d status=%s emitted=%s",
+                    attempt, exc.code, emitted,
+                )
+                if emitted or not _retryable(exc.code):
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Gemini error {exc.code}: {detail}",
+                    ) from exc
+                _backoff_sleep(attempt)
+                continue
+            except HTTPException:
+                raise
+            except Exception as exc:  # noqa: BLE001 - network error
+                last_error = exc
+                logger.warning(
+                    "gemini stream network error attempt=%d: %s", attempt, exc
+                )
+                if emitted:
+                    break
+                _backoff_sleep(attempt)
+                continue
+            if usage.get("promptTokenCount") is not None:
+                yield (
+                    "usage",
+                    (
+                        int(usage.get("promptTokenCount", 0)),
+                        int(usage.get("candidatesTokenCount", 0)),
+                        False,
+                    ),
+                )
+            else:
+                yield (
+                    "usage",
+                    (
+                        estimate_tokens(system_prompt + question),
+                        estimate_tokens("".join(text_parts)),
+                        True,
+                    ),
+                )
+            return
+        raise HTTPException(
+            status_code=502, detail=f"LLM provider error: {last_error}"
+        )
 
 
 def get_llm_provider() -> LLMProvider:
@@ -1084,7 +1289,7 @@ _rate_hits: dict[str, list[float]] = {}
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path != "/chat":
+    if request.url.path not in ("/chat", "/chat/stream"):
         return await call_next(request)
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
@@ -1148,11 +1353,19 @@ def list_products():
     return [ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")}) for p in load_shop_data()["products"]]
 
 
-@app.post("/chat", response_model=ChatResponse)
-def chat(
+def _chat_events(
     payload: ChatRequest,
-    retriever: ChromaRetriever = Depends(get_retriever),  # noqa: B008
-):
+    retriever: ChromaRetriever,
+    stream: bool = False,
+) -> Iterator[tuple[str, Any]]:
+    """The one chat pipeline behind /chat and /chat/stream.
+
+    Yields ("token", text) events while the LLM generates (stream
+    mode only) and exactly one final ("done", ChatResponse). The
+    deterministic paths (order lookup, relevance-threshold refusal)
+    yield only "done" - there is no generation to stream. Raises
+    HTTPException for validation / provider failures; /chat lets it
+    propagate, /chat/stream turns it into an "error" SSE event."""
     started = time.time()
     question = payload.question.strip()
     prompt_version = payload.prompt_version or settings.prompt_version
@@ -1193,7 +1406,7 @@ def chat(
                 "Cotopaxi (see cotopaxi.com) and we will look it up."
             )
             _finalize_trace(trace, started)
-            return ChatResponse(
+            yield ("done", ChatResponse(
                 answer=trace.answer,
                 citations=[],
                 model="order-lookup",
@@ -1206,12 +1419,13 @@ def chat(
                 tokens_estimated=True,
                 cost_usd=0.0,
                 latency_ms=trace.latency_ms,
-            )
+            ))
+            return
         answer = order_answer(order)
         trace.status = "ok"
         trace.answer = answer
         _finalize_trace(trace, started)
-        return ChatResponse(
+        yield ("done", ChatResponse(
             answer=answer,
             citations=[
                 Citation(source=f"orders/{order.id}", chunk=0, text=answer)
@@ -1226,7 +1440,8 @@ def chat(
             tokens_estimated=True,
             cost_usd=0.0,
             latency_ms=trace.latency_ms,
-        )
+        ))
+        return
 
     # 2) RAG path — needs an LLM key.
     try:
@@ -1303,7 +1518,7 @@ def chat(
         trace.status = "refused"
         trace.answer = REFUSAL_SENTENCE
         _finalize_trace(trace, started)
-        return ChatResponse(
+        yield ("done", ChatResponse(
             answer=REFUSAL_SENTENCE,
             citations=[],
             model=provider.name,
@@ -1317,7 +1532,8 @@ def chat(
             tokens_estimated=True,
             cost_usd=0.0,
             latency_ms=trace.latency_ms,
-        )
+        ))
+        return
     catalog_block = ""
     if matched:
         lines = "\n".join(
@@ -1349,6 +1565,7 @@ def chat(
             + turns
         )
 
+    ttft_ms: float | None = None
     try:
         with SpanTimer(
             trace,
@@ -1357,11 +1574,80 @@ def chat(
                 "model": provider.name,
                 "prompt_version": prompt_version,
                 "history_turns": len(payload.history),
+                "streamed": stream,
             },
         ) as span:
-            answer, tokens_in, tokens_out, estimated = _generate_with_usage(
-                provider, system_prompt, question
-            )
+            if not stream:
+                answer, tokens_in, tokens_out, estimated = (
+                    _generate_with_usage(provider, system_prompt, question)
+                )
+            else:
+                # Hold tokens back while the answer so far could
+                # still become exactly REFUSAL_SENTENCE: a refusal
+                # must arrive as structured refused=true in "done",
+                # never as streamed text the client already rendered
+                # as an answer. The first token that rules the
+                # refusal out flushes everything held; TTFT is when
+                # that first visible token leaves, not when the
+                # model produced its first (held) one.
+                parts: list[str] = []
+                held = ""
+                visible = False
+                stream_chunks = 0
+                tokens_in = tokens_out = 0
+                estimated = True
+                try:
+                    for kind, data in _stream_with_usage(
+                        provider, system_prompt, question
+                    ):
+                        if kind == "usage":
+                            tokens_in, tokens_out, estimated = data
+                            continue
+                        stream_chunks += 1
+                        parts.append(data)
+                        if visible:
+                            yield ("token", data)
+                            continue
+                        held += data
+                        if not REFUSAL_SENTENCE.startswith(held.strip()):
+                            visible = True
+                            ttft_ms = (time.time() - started) * 1000
+                            yield ("token", held)
+                            held = ""
+                    answer = "".join(parts)
+                    if held and answer.strip() != REFUSAL_SENTENCE:
+                        # A short answer that is a refusal prefix but not
+                        # the refusal itself ("I don't know" alone): it
+                        # was held to the end, flush it now.
+                        ttft_ms = (time.time() - started) * 1000
+                        yield ("token", held)
+                    span.attributes.update(
+                        {
+                            "ttft_ms": (
+                                round(ttft_ms, 1) if ttft_ms is not None else None
+                            ),
+                            "stream_chunks": stream_chunks,
+                        }
+                    )
+                except GeneratorExit:
+                    # Client disconnected mid-stream: persist what
+                    # happened (partial answer, no usage yet) as a
+                    # cancelled trace instead of losing it, then
+                    # let the close propagate.
+                    trace.status = "cancelled"
+                    trace.answer = "".join(parts)
+                    span.attributes.update(
+                        {
+                            "ttft_ms": (
+                                round(ttft_ms, 1)
+                                if ttft_ms is not None
+                                else None
+                            ),
+                            "stream_chunks": stream_chunks,
+                            "cancelled": True,
+                        }
+                    )
+                    raise
             span.attributes.update(
                 {
                     "tokens_in": tokens_in,
@@ -1370,6 +1656,11 @@ def chat(
                     "prompt_chars": len(system_prompt),
                 }
             )
+    except GeneratorExit:
+        # SpanTimer has exited by now, so the llm span is on the
+        # trace; persist the cancelled trace set up above.
+        _finalize_trace(trace, started)
+        raise
     except HTTPException:
         trace.status = "error"
         trace.answer = "LLM provider error"
@@ -1390,7 +1681,7 @@ def chat(
     trace.tokens_estimated = estimated
     search_text = question + "\n" + "\n".join(c.text for c in chunks)
     _finalize_trace(trace, started)
-    return ChatResponse(
+    yield ("done", ChatResponse(
         answer=answer,
         citations=[]
         if refused
@@ -1409,6 +1700,64 @@ def chat(
         tokens_estimated=estimated,
         cost_usd=trace.cost_usd,
         latency_ms=trace.latency_ms,
+        ttft_ms=ttft_ms,
+    ))
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(
+    payload: ChatRequest,
+    retriever: ChromaRetriever = Depends(get_retriever),  # noqa: B008
+):
+    for kind, data in _chat_events(payload, retriever, stream=False):
+        if kind == "done":
+            return data
+    raise HTTPException(status_code=500, detail="chat produced no response")
+
+
+@app.post("/chat/stream")
+def chat_stream(
+    payload: ChatRequest,
+    retriever: ChromaRetriever = Depends(get_retriever),  # noqa: B008
+):
+    """Server-Sent Events version of /chat, same request body.
+
+    Events: "token" {"text": ...} as the LLM generates, then one
+    "done" carrying the full ChatResponse (citations, refused,
+    trace_id, tokens, cost, latency_ms, ttft_ms). Deterministic
+    answers (order lookup, threshold refusal) emit only "done";
+    an LLM refusal emits no tokens either — it is held back until
+    the structured done event, so a client never renders a refusal
+    as answer text. Failures after the stream opens (provider not
+    configured, provider error mid-generation) arrive as an "error"
+    event {"status": ..., "detail": ...}; request validation still
+    fails with a plain 422 before the stream starts."""
+
+    def events() -> Iterator[str]:
+        try:
+            for kind, data in _chat_events(payload, retriever, stream=True):
+                if kind == "token":
+                    yield (
+                        "event: token\n"
+                        f"data: {json.dumps({'text': data})}\n\n"
+                    )
+                else:
+                    yield (
+                        "event: done\n"
+                        f"data: {json.dumps(data.model_dump())}\n\n"
+                    )
+        except HTTPException as exc:
+            yield (
+                "event: error\n"
+                "data: "
+                + json.dumps({"status": exc.status_code, "detail": exc.detail})
+                + "\n\n"
+            )
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 

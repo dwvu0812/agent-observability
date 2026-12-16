@@ -54,6 +54,39 @@ class FakeProvider:
         return self.answer, self.tokens_in, self.tokens_out, False
 
 
+class FakeProviderStream:
+    """Fake LLM with true token streaming (generate_stream protocol).
+
+    fail_after=N raises a provider-style HTTPException after N token
+    chunks, to exercise the mid-stream error path."""
+
+    name = "fake:stream"
+
+    def __init__(self, chunks=("Free ", "shipping ", "over $99."),
+                 tokens_in=800, tokens_out=20, fail_after=None):
+        self.chunks = chunks
+        self.tokens_in = tokens_in
+        self.tokens_out = tokens_out
+        self.fail_after = fail_after
+        self.last_system_prompt = ""
+
+    def generate(self, system_prompt: str, question: str) -> str:
+        self.last_system_prompt = system_prompt
+        return "".join(self.chunks)
+
+    def generate_stream(self, system_prompt: str, question: str):
+        from fastapi import HTTPException
+
+        self.last_system_prompt = system_prompt
+        for i, chunk in enumerate(self.chunks):
+            if self.fail_after is not None and i >= self.fail_after:
+                raise HTTPException(status_code=502, detail="stream died")
+            yield ("token", chunk)
+        if self.fail_after is not None and self.fail_after >= len(self.chunks):
+            raise HTTPException(status_code=502, detail="stream died")
+        yield ("usage", (self.tokens_in, self.tokens_out, False))
+
+
 class FakeProviderLegacy:
     """Fake LLM with generate() only — exercises the len/4 estimate fallback."""
 

@@ -4,8 +4,32 @@ Every /chat request — order lookup, RAG answer, refusal, unknown
 order — must create exactly one trace with the right spans.
 """
 
+import json
+
 import main
-from tests.conftest import FakeProvider, FakeProviderLegacy, make_client, sample_chunk
+from tests.conftest import (
+    FakeProvider,
+    FakeProviderLegacy,
+    FakeProviderStream,
+    make_client,
+    sample_chunk,
+)
+
+
+def parse_sse(text):
+    """Parse an SSE body into [(event, data-dict), ...]."""
+    events = []
+    for block in text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        name, data = None, None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                name = line[len("event:"):].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[len("data:"):].strip())
+        events.append((name, data))
+    return events
 
 
 def test_health_and_ready(monkeypatch):
@@ -364,3 +388,147 @@ def test_order_id_is_never_guessed_from_history(monkeypatch):
     ).json()
     assert body["model"] == "fake:test"
     assert body["order"] is None
+
+
+def test_chat_stream_tokens_then_done_with_ttft(monkeypatch):
+    provider = FakeProviderStream()
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=provider
+    )
+    resp = client.post(
+        "/chat/stream", json={"question": "Is shipping free over $99?"}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(resp.text)
+    tokens = [d["text"] for name, d in events if name == "token"]
+    assert "".join(tokens) == "Free shipping over $99."
+    assert events[-1][0] == "done"
+    done = events[-1][1]
+    assert done["answer"] == "Free shipping over $99."
+    assert done["refused"] is False
+    assert done["citations"] and done["tokens_in"] == 800
+    assert done["ttft_ms"] is not None and done["ttft_ms"] >= 0
+    trace = client.get(f"/traces/{done['trace_id']}").json()
+    llm = next(s for s in trace["spans"] if s["name"] == "llm")
+    assert llm["attributes"]["streamed"] is True
+    assert llm["attributes"]["stream_chunks"] == 3
+    assert llm["attributes"]["ttft_ms"] is not None
+
+
+def test_chat_stream_llm_refusal_emits_no_tokens(monkeypatch):
+    # The refusal sentence streamed chunk by chunk must never reach
+    # the client as token text: it is held back and reported only as
+    # structured refused=true in done, with no citations.
+    refusal = "I don't know \u2014 the shop documents don't cover that."
+    provider = FakeProviderStream(
+        chunks=("I don't ", "know \u2014 the shop ", "documents don't cover that.")
+    )
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=provider
+    )
+    events = parse_sse(
+        client.post("/chat/stream", json={"question": "Is shipping free?"}).text
+    )
+    assert [name for name, _ in events] == ["done"]
+    done = events[0][1]
+    assert done["answer"] == refusal
+    assert done["refused"] is True
+    assert done["citations"] == [] and done["products"] == []
+    assert done["ttft_ms"] is None
+    trace = client.get(f"/traces/{done['trace_id']}").json()
+    assert trace["status"] == "refused"
+
+
+def test_chat_stream_deterministic_paths_emit_done_only(monkeypatch):
+    provider = FakeProviderStream()
+    client, _ = make_client(monkeypatch, chunks=[], provider=provider,
+                            best_bm25_score=0.5)
+    order_events = parse_sse(
+        client.post(
+            "/chat/stream", json={"question": "Where is my order #1001?"}
+        ).text
+    )
+    assert [name for name, _ in order_events] == ["done"]
+    assert order_events[0][1]["model"] == "order-lookup"
+    assert order_events[0][1]["ttft_ms"] is None
+    refusal_events = parse_sse(
+        client.post(
+            "/chat/stream", json={"question": "Do you accept Bitcoin?"}
+        ).text
+    )
+    assert [name for name, _ in refusal_events] == ["done"]
+    assert refusal_events[0][1]["refused"] is True
+
+
+def test_chat_stream_mid_stream_error_event_and_trace(monkeypatch):
+    provider = FakeProviderStream(fail_after=1)
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=provider
+    )
+    events = parse_sse(
+        client.post("/chat/stream", json={"question": "Is shipping free?"}).text
+    )
+    assert events[0] == ("token", {"text": "Free "})
+    assert events[-1][0] == "error"
+    assert events[-1][1]["status"] == 502
+    traces = client.get("/traces").json()["traces"]
+    assert traces[0]["status"] == "error"
+
+
+def test_chat_stream_legacy_provider_fallback_chunks(monkeypatch):
+    # A generate()-only provider still streams through the same
+    # contract (word-chunked), with estimated token counts.
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=FakeProviderLegacy()
+    )
+    events = parse_sse(
+        client.post("/chat/stream", json={"question": "Is shipping free?"}).text
+    )
+    tokens = [d["text"] for name, d in events if name == "token"]
+    assert "".join(tokens) == "Legacy fake answer"
+    done = events[-1][1]
+    assert done["tokens_estimated"] is True
+    assert done["ttft_ms"] is not None
+
+
+def test_chat_stream_shares_the_chat_rate_limit(monkeypatch):
+    # /chat/stream must not be a rate-limit bypass around /chat.
+    import time as _time
+
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=FakeProviderStream()
+    )
+    main._rate_hits["testclient"] = [_time.monotonic()] * 60
+    try:
+        resp = client.post(
+            "/chat/stream", json={"question": "Is shipping free?"}
+        )
+        assert resp.status_code == 429
+    finally:
+        main._rate_hits.pop("testclient", None)
+
+
+def test_chat_stream_disconnect_persists_cancelled_trace(monkeypatch):
+    # Closing the event generator mid-stream (client disconnect)
+    # must still persist a trace: status cancelled, partial answer,
+    # llm span present with cancelled=true.
+    from tests.conftest import FakeRetriever
+
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=FakeProviderStream()
+    )
+    events = main._chat_events(
+        main.ChatRequest(question="Is shipping free?"),
+        FakeRetriever(chunks=[sample_chunk()]),
+        stream=True,
+    )
+    kind, text = next(events)
+    assert (kind, text) == ("token", "Free ")
+    events.close()
+    traces = client.get("/traces").json()["traces"]
+    assert traces[0]["status"] == "cancelled"
+    assert traces[0]["answer"] == "Free "
+    llm = next(s for s in traces[0]["spans"] if s["name"] == "llm")
+    assert llm["attributes"]["cancelled"] is True
+    assert llm["attributes"]["stream_chunks"] == 1
