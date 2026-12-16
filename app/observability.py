@@ -392,7 +392,7 @@ class TraceStore:
         avg_cost = (
             sum(float(r["cost_usd"]) for r in rows) / total if total else 0.0
         )
-        checks = [
+        checks: list[dict[str, Any]] = [
             {
                 "name": "p95_latency_ms",
                 "observed": p95_latency,
