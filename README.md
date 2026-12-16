@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**58 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**62 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -59,6 +59,17 @@ curl -X POST http://127.0.0.1:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"question": "Where is my order #1002?"}'
 ```
+
+Multi-turn: `POST /chat` accepts an optional `history` (≤10
+`{"role": "user"|"assistant", "content": ...}` turns). A follow-up
+that names no product ("How much is it?") resolves its referent from
+the most recent user turn for retrieval and catalog matching, and
+the history reaches the prompt labelled context-only — never a
+source of prices or policies. Order lookup stays
+current-question-only (an order id is never guessed from history),
+and the `retrieve`/`llm` spans record `history_turns` so a trace
+shows when history drove the match. Single-turn requests are
+unchanged.
 
 Every `/chat` response carries its `trace_id`, `prompt_version`,
 `tokens_in` / `tokens_out`, `cost_usd` and `latency_ms` — fetch the
@@ -290,7 +301,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**58 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**62 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -374,7 +385,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 58 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter
+tests/             # 62 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
@@ -411,4 +422,3 @@ Dockerfile / docker-compose.yml
 2. Streaming `/chat` (SSE) with time-to-first-token in the trace.
 3. Reranker (cross-encoder) as a `rerank` span, measured against the
    same 34-case eval.
-4. Multi-turn memory, ported from langgraph-support-agent.
