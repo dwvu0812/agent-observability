@@ -361,6 +361,93 @@ class TraceStore:
             "pricing_usd_per_1m": PRICING,
         }
 
+    def alerts(
+        self,
+        *,
+        p95_latency_threshold_ms: float,
+        avg_cost_threshold_usd: float,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Threshold checks over stored traces, with the traces to inspect.
+
+        Two aggregate checks decide ``status``: p95 latency and average
+        cost per request. ``flagged_traces`` is deliberately separate:
+        an individual trace can exceed a threshold while the aggregate
+        is still healthy, and that trace is exactly what an operator
+        needs to drill into before the aggregate breaches. Flagged
+        traces are ordered by their worst threshold ratio, so the most
+        extreme offender comes first.
+        """
+        if p95_latency_threshold_ms <= 0:
+            raise ValueError("p95_latency_threshold_ms must be positive")
+        if avg_cost_threshold_usd <= 0:
+            raise ValueError("avg_cost_threshold_usd must be positive")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT trace_id, question, model, prompt_version, status,"
+                " cost_usd, latency_ms, created_at FROM traces"
+            ).fetchall()
+        total = len(rows)
+        p95_latency = percentile([float(r["latency_ms"]) for r in rows], 95)
+        avg_cost = (
+            sum(float(r["cost_usd"]) for r in rows) / total if total else 0.0
+        )
+        checks = [
+            {
+                "name": "p95_latency_ms",
+                "observed": p95_latency,
+                "threshold": p95_latency_threshold_ms,
+                "breached": (
+                    p95_latency is not None
+                    and p95_latency > p95_latency_threshold_ms
+                ),
+            },
+            {
+                "name": "avg_cost_usd_per_request",
+                "observed": round(avg_cost, 6),
+                "threshold": avg_cost_threshold_usd,
+                "breached": avg_cost > avg_cost_threshold_usd,
+            },
+        ]
+        flagged: list[dict[str, Any]] = []
+        for r in rows:
+            latency = float(r["latency_ms"])
+            cost = float(r["cost_usd"])
+            reasons = []
+            if latency > p95_latency_threshold_ms:
+                reasons.append("latency")
+            if cost > avg_cost_threshold_usd:
+                reasons.append("cost")
+            if not reasons:
+                continue
+            flagged.append({
+                "trace_id": r["trace_id"],
+                "question": r["question"],
+                "model": r["model"],
+                "prompt_version": r["prompt_version"],
+                "status": r["status"],
+                "latency_ms": latency,
+                "cost_usd": cost,
+                "created_at": r["created_at"],
+                "reasons": reasons,
+                "_worst_ratio": max(
+                    latency / p95_latency_threshold_ms,
+                    cost / avg_cost_threshold_usd,
+                ),
+            })
+        flagged.sort(key=lambda t: t["_worst_ratio"], reverse=True)
+        flagged_count = len(flagged)
+        flagged = flagged[: max(0, limit)]
+        for trace in flagged:
+            del trace["_worst_ratio"]
+        return {
+            "status": "alert" if any(c["breached"] for c in checks) else "ok",
+            "total_requests": total,
+            "checks": checks,
+            "flagged_count": flagged_count,
+            "flagged_traces": flagged,
+        }
+
     # -- eval runs ---------------------------------------------------
     def save_eval_run(self, run: dict[str, Any]) -> None:
         with self._lock:

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**54 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**58 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -29,6 +29,7 @@ everything around it:
 | Per-request trace (retrieve / LLM / tool / guardrail spans) | ✅ every `/chat` request | ❌ none |
 | Token + cost + latency per request, p50/p95 | ✅ `GET /metrics` | ❌ none |
 | Dashboard with trace drill-down + eval over time | ✅ `GET /dashboard` | ❌ none |
+| Trace-based alerting (p95 latency / avg cost thresholds) | ✅ `GET /alerts` | ❌ none |
 | Eval-as-dataset with run history | ✅ 34 cases, stored runs | script only, no history |
 | LLM-as-judge for open-ended questions | ✅ `--judge` | ❌ none |
 | Drift detection (prompt change → score change) | ✅ `scripts/drift.py` | ❌ none |
@@ -52,6 +53,7 @@ Then try it:
 curl http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/dashboard        # HTML dashboard
 curl http://127.0.0.1:8000/metrics          # JSON aggregates
+curl http://127.0.0.1:8000/alerts           # threshold checks + flagged traces
 curl http://127.0.0.1:8000/traces           # recent traces with spans
 curl -X POST http://127.0.0.1:8000/chat \
   -H "Content-Type: application/json" \
@@ -83,6 +85,7 @@ docker compose up --build
 | `GET /traces` | Most recent traces (newest first), each with its spans. |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
 | `GET /metrics` | Aggregate token / cost / latency (p50/p95), by model / prompt version / status, plus latest eval runs. |
+| `GET /alerts` | Aggregate p95-latency and avg-cost/request checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, overridable per call), plus individual traces over either threshold, worst first. |
 | `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). |
 | `GET /prompts` | The versioned prompt registry. |
@@ -142,6 +145,14 @@ customer question ──► order id? ──yes──► tool_call span ──�
 - **Dashboard:** plain server-rendered HTML — totals, p50/p95, avg
   cost/request, token totals, eval score over time, and the 20 most
   recent traces, each expandable to its spans. No build step.
+- **Alerting** (`GET /alerts`): two aggregate checks — p95 latency and
+  average cost/request — against env-configured thresholds
+  (`ALERT_P95_LATENCY_MS`, `ALERT_AVG_COST_USD_PER_REQUEST`),
+  overridable per call. The response lists individual traces over
+  either threshold with their reasons (`latency` / `cost`), worst
+  threshold ratio first, so an offender is visible before the
+  aggregate breaches. It reports; it does not page anyone — wiring
+  the `alert` status to a pager/webhook is the deployer's job.
 - **Prompt registry** (`app/prompts.py`): v1 is the production prompt
   from shopify-support-agent (catalog lines authoritative for a named
   product's price/stock, accent-tolerant). v2 is a deliberate
@@ -279,10 +290,10 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**54 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**58 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
-  every request type, cost math, p50/p95 math, dashboard + metrics
-  endpoints, eval scoring + judge (mocked LLM), drift detection
+  every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
+  dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
   (score drop → flag), prompt versioning, exporter no-op without keys.
   GitHub Actions runs compile check + ruff + mypy + tests on every
   push; the offline eval step has `continue-on-error: true` — pytest
@@ -348,7 +359,7 @@ Notes: `gemini-2.5-flash-lite` is no longer available to new users (404);
 
 ```
 main.py            # FastAPI app: settings, providers, retrieval, order tool,
-                   #   tracing in /chat, /traces /metrics /dashboard /export
+                   #   tracing in /chat, /traces /metrics /alerts /dashboard /export
 ingest.py          # chunk + embed docs/ into Chroma
 app/observability.py  # Trace/Span model, SQLite TraceStore, cost + p50/p95,
                    #   Langfuse JSONL export + SDK exporter (no-op w/o keys)
@@ -363,7 +374,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 54 tests: traces, cost, percentiles, dashboard, eval, drift, prompts, exporter
+tests/             # 58 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
@@ -398,8 +409,6 @@ Dockerfile / docker-compose.yml
 1. Langfuse Cloud connected + a public dashboard link (needs the
    user's Langfuse account — keys are theirs to create).
 2. Streaming `/chat` (SSE) with time-to-first-token in the trace.
-3. Trace-based alerting: p95 latency or cost/request crossing a
-   threshold → a flagged trace list (the data is already stored).
-4. Reranker (cross-encoder) as a `rerank` span, measured against the
+3. Reranker (cross-encoder) as a `rerank` span, measured against the
    same 34-case eval.
-5. Multi-turn memory, ported from langgraph-support-agent.
+4. Multi-turn memory, ported from langgraph-support-agent.

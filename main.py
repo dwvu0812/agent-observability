@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from openai import OpenAI
@@ -183,6 +183,14 @@ class Settings:
     )
     prompt_version: str = field(
         default_factory=lambda: os.getenv("PROMPT_VERSION", DEFAULT_PROMPT_VERSION)
+    )
+    alert_p95_latency_ms: float = field(
+        default_factory=lambda: float(os.getenv("ALERT_P95_LATENCY_MS", "5000"))
+    )
+    alert_avg_cost_usd_per_request: float = field(
+        default_factory=lambda: float(
+            os.getenv("ALERT_AVG_COST_USD_PER_REQUEST", "0.01")
+        )
     )
     langfuse_public_key: str | None = field(
         default_factory=lambda: os.getenv("LANGFUSE_PUBLIC_KEY") or None
@@ -1393,6 +1401,34 @@ def metrics():
     data["langfuse_enabled"] = get_langfuse_exporter().enabled
     data["prompt_versions"] = list_versions()
     return data
+
+
+@app.get("/alerts")
+def alerts(
+    p95_latency_threshold_ms: float | None = Query(default=None, gt=0),
+    avg_cost_threshold_usd: float | None = Query(default=None, gt=0),
+    limit: int = Query(default=20, ge=0, le=200),
+):
+    """Trace-based alerting over stored traces.
+
+    Aggregate p95 latency and average cost/request are checked against
+    thresholds (env defaults, overridable per call); the response also
+    lists individual traces over either threshold, worst first, so an
+    operator can drill into the offenders via ``GET /traces/{id}``.
+    """
+    return get_trace_store().alerts(
+        p95_latency_threshold_ms=(
+            p95_latency_threshold_ms
+            if p95_latency_threshold_ms is not None
+            else settings.alert_p95_latency_ms
+        ),
+        avg_cost_threshold_usd=(
+            avg_cost_threshold_usd
+            if avg_cost_threshold_usd is not None
+            else settings.alert_avg_cost_usd_per_request
+        ),
+        limit=limit,
+    )
 
 
 @app.get("/export/traces")

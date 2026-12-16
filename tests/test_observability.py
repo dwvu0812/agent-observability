@@ -170,3 +170,70 @@ def test_export_jsonl_roundtrip(tmp_path):
     lines = [json.loads(line) for line in out.read_text().splitlines()]
     assert lines[0]["type"] == "trace-create"
     assert lines[1]["type"] == "span-create"
+
+
+def test_alerts_breach_and_flag_worst_traces_first(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(Trace(question="fast cheap", latency_ms=100, cost_usd=0.001))
+    store.save_trace(Trace(question="slow", latency_ms=9000, cost_usd=0.001))
+    store.save_trace(Trace(question="pricey", latency_ms=100, cost_usd=0.05))
+    store.save_trace(Trace(question="slow and pricey", latency_ms=20000, cost_usd=0.02))
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01
+    )
+
+    assert result["status"] == "alert"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["p95_latency_ms"]["observed"] == 20000
+    assert checks["p95_latency_ms"]["breached"] is True
+    assert checks["avg_cost_usd_per_request"]["breached"] is True
+    assert result["flagged_count"] == 3
+    # Worst threshold ratio first: "pricey" is 5x its cost threshold,
+    # "slow and pricey" 4x latency, "slow" 1.8x latency.
+    assert [t["question"] for t in result["flagged_traces"]] == [
+        "pricey", "slow and pricey", "slow",
+    ]
+    reasons = {t["question"]: t["reasons"] for t in result["flagged_traces"]}
+    assert reasons["slow"] == ["latency"]
+    assert reasons["pricey"] == ["cost"]
+    assert reasons["slow and pricey"] == ["latency", "cost"]
+
+
+def test_alerts_flag_individual_trace_while_aggregate_ok(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(39):
+        store.save_trace(Trace(question=f"q{i}", latency_ms=100, cost_usd=0.0))
+    store.save_trace(Trace(question="one slow", latency_ms=9000, cost_usd=0.0))
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01, limit=0
+    )
+
+    # p95 of 40 traces (nearest-rank) is the 38th value: still 100 ms,
+    # so the aggregate is healthy - but the slow trace is still flagged.
+    assert result["status"] == "ok"
+    assert result["flagged_count"] == 1
+    assert result["flagged_traces"] == []  # limit=0 truncates the list only
+
+
+def test_alerts_empty_store_and_invalid_thresholds(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01
+    )
+    assert result["status"] == "ok"
+    assert result["total_requests"] == 0
+    assert result["checks"][0]["observed"] is None
+    assert result["flagged_traces"] == []
+
+    for kwargs in (
+        {"p95_latency_threshold_ms": 0, "avg_cost_threshold_usd": 0.01},
+        {"p95_latency_threshold_ms": 5000, "avg_cost_threshold_usd": -1},
+    ):
+        try:
+            store.alerts(**kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {kwargs}")

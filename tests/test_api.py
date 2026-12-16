@@ -229,3 +229,33 @@ def test_no_key_rag_request_records_error_trace(monkeypatch):
     traces = client.get("/traces").json()["traces"]
     assert len(traces) == 1
     assert traces[0]["status"] == "error"
+
+
+def test_alerts_endpoint_threshold_overrides(monkeypatch):
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    client.post("/chat", json={"question": "Where is my order #1001?"})
+    client.post("/chat", json={"question": "Is shipping free?"})
+
+    # Generous thresholds: healthy, nothing flagged.
+    ok = client.get(
+        "/alerts",
+        params={"p95_latency_threshold_ms": 60000, "avg_cost_threshold_usd": 1},
+    ).json()
+    assert ok["status"] == "ok"
+    assert ok["total_requests"] == 2
+    assert ok["flagged_count"] == 0
+
+    # A cost threshold below the RAG trace's cost flags that trace and
+    # breaches the average-cost check.
+    alert = client.get(
+        "/alerts",
+        params={"p95_latency_threshold_ms": 60000, "avg_cost_threshold_usd": 0.000001},
+    ).json()
+    assert alert["status"] == "alert"
+    assert alert["flagged_count"] >= 1
+    assert all("cost" in t["reasons"] for t in alert["flagged_traces"])
+
+    # Non-positive thresholds are rejected by query validation.
+    assert client.get(
+        "/alerts", params={"p95_latency_threshold_ms": 0}
+    ).status_code == 422
