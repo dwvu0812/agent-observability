@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -1285,6 +1286,34 @@ async def request_id_middleware(request: Request, call_next):
 
 _rate_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
+_RATE_WINDOW_SECONDS = 60.0
+
+
+def _check_rate_limit(client_ip: str, now: float | None = None) -> int | None:
+    """Record a hit for ``client_ip``; return Retry-After seconds if limited.
+
+    The wait is the real time until the oldest hit leaves the 60s window
+    (ceil, min 1), not a flat 60: a client whose oldest hit is seconds
+    from expiring should not wait a full minute for a free slot. Every
+    check also prunes IPs with no hit inside the window, so limiter state
+    stays bounded by clients active in the last minute instead of growing
+    one entry per IP ever seen.
+    """
+    if now is None:
+        now = time.monotonic()
+    with _rate_lock:
+        for ip in list(_rate_hits):
+            fresh = [t for t in _rate_hits[ip] if now - t < _RATE_WINDOW_SECONDS]
+            if fresh:
+                _rate_hits[ip] = fresh
+            else:
+                del _rate_hits[ip]
+        hits = _rate_hits.get(client_ip, [])
+        if len(hits) >= settings.rate_limit_per_minute:
+            return max(1, math.ceil(hits[0] + _RATE_WINDOW_SECONDS - now))
+        hits.append(now)
+        _rate_hits[client_ip] = hits
+        return None
 
 
 @app.middleware("http")
@@ -1292,17 +1321,15 @@ async def rate_limit_middleware(request: Request, call_next):
     if request.url.path not in ("/chat", "/chat/stream"):
         return await call_next(request)
     client_ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    with _rate_lock:
-        hits = [t for t in _rate_hits.get(client_ip, []) if now - t < 60]
-        if len(hits) >= settings.rate_limit_per_minute:
-            return JSONResponse(
-                status_code=429,
-                content={"detail": "Too many requests, try again in a minute."},
-                headers={"Retry-After": "60"},
-            )
-        hits.append(now)
-        _rate_hits[client_ip] = hits
+    retry_after = _check_rate_limit(client_ip)
+    if retry_after is not None:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": f"Too many requests, try again in {retry_after} seconds."
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
     return await call_next(request)
 
 
