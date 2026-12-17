@@ -127,6 +127,69 @@ def test_metrics_empty_store(tmp_path):
     assert m["total_requests"] == 0
     assert m["latency_ms"]["p50"] is None
     assert m["avg_cost_usd_per_request"] == 0.0
+    assert m["breakdowns"] == {"model": {}, "prompt_version": {}}
+
+
+def test_metrics_breakdown_compares_prompt_versions(tmp_path):
+    # The operator question: did v2 change cost / latency / refusals?
+    # Top-level averages cannot answer it; the breakdown must.
+    store = TraceStore(tmp_path / "t.db")
+    for lat, status in [(100, "ok"), (300, "refused")]:
+        store.save_trace(Trace(
+            question="q", model="gemini-3.5-flash-lite", prompt_version="v1",
+            status=status, tokens_in=1000, tokens_out=100,
+            latency_ms=lat, cost_usd=0.001,
+        ))
+    for lat, status in [(50, "ok"), (150, "ok"), (200, "error"), (400, "refused")]:
+        store.save_trace(Trace(
+            question="q", model="gpt-4o-mini", prompt_version="v2",
+            status=status, tokens_in=500, tokens_out=50,
+            latency_ms=lat, cost_usd=0.0005,
+        ))
+    m = store.metrics()
+    v1 = m["breakdowns"]["prompt_version"]["v1"]
+    v2 = m["breakdowns"]["prompt_version"]["v2"]
+    assert v1["requests"] == 2 and v1["refusal_rate"] == 0.5
+    assert v1["avg_cost_usd_per_request"] == 0.001
+    assert v1["latency_ms"] == {"p50": 100, "p95": 300}
+    assert v2["requests"] == 4 and v2["refusal_rate"] == 0.25
+    assert v2["error_rate"] == 0.25 and v2["errors"] == 1
+    assert v2["total_cost_usd"] == 0.002
+    assert v2["total_tokens_in"] == 2000 and v2["total_tokens_out"] == 200
+    # Count dicts stay for backward compatibility.
+    assert m["by_prompt_version"] == {"v1": 2, "v2": 4}
+
+
+def test_metrics_breakdown_by_model_and_unknown_group(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(Trace(question="q", latency_ms=10, cost_usd=0.0))
+    store.save_trace(Trace(
+        question="q", model="gpt-4o-mini", prompt_version="v1",
+        status="ok", latency_ms=90, cost_usd=0.002,
+    ))
+    m = store.metrics()
+    assert set(m["breakdowns"]["model"]) == {"unknown", "gpt-4o-mini"}
+    assert m["breakdowns"]["model"]["unknown"]["requests"] == 1
+    assert m["breakdowns"]["prompt_version"]["unknown"]["refusal_rate"] == 0.0
+
+
+def test_metrics_breakdown_sums_match_totals(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(6):
+        store.save_trace(Trace(
+            question=f"q{i}", model="gemini-3.5-flash-lite" if i % 2 else "gpt-4o-mini",
+            prompt_version="v1" if i < 3 else "v2", status="ok",
+            tokens_in=100 * i, tokens_out=10 * i,
+            latency_ms=100 + i, cost_usd=0.001 * i,
+        ))
+    m = store.metrics()
+    for dim in ("model", "prompt_version"):
+        groups = m["breakdowns"][dim].values()
+        assert sum(g["requests"] for g in groups) == m["total_requests"]
+        assert sum(g["total_tokens_in"] for g in groups) == m["total_tokens_in"]
+        assert abs(
+            sum(g["total_cost_usd"] for g in groups) - m["total_cost_usd"]
+        ) < 1e-9
 
 
 def test_eval_run_roundtrip(tmp_path):

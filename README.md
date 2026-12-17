@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**69 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**72 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -96,7 +96,7 @@ docker compose up --build
 | `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
 | `GET /traces` | Most recent traces (newest first), each with its spans. |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
-| `GET /metrics` | Aggregate token / cost / latency (p50/p95), by model / prompt version / status, plus latest eval runs. |
+| `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. |
 | `GET /alerts` | Aggregate p95-latency and avg-cost/request checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, overridable per call), plus individual traces over either threshold, worst first. |
 | `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). |
@@ -153,7 +153,11 @@ customer question ──► order id? ──yes──► tool_call span ──�
   from list prices*, not a bill — and free-tier usage costs $0 in
   reality; the number answers "what would this cost at scale?".
 - **Latency:** per-request total in the trace; p50/p95 over stored
-  traces in `GET /metrics` (nearest-rank percentile).
+  traces in `GET /metrics` (nearest-rank percentile). The same
+  endpoint's `breakdowns` split requests, refusal/error rate, tokens,
+  cost and p50/p95 by model and by prompt version — the comparison an
+  operator needs after a prompt or model change, which top-level
+  averages hide.
 - **Dashboard:** plain server-rendered HTML — totals, p50/p95, avg
   cost/request, token totals, eval score over time, and the 20 most
   recent traces, each expandable to its spans. No build step.
@@ -302,7 +306,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**69 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**72 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -386,7 +390,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 69 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter, streaming
+tests/             # 72 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter, streaming
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

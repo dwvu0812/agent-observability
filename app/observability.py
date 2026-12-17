@@ -340,6 +340,40 @@ class TraceStore:
             by_model[r["model"] or "unknown"] = by_model.get(r["model"] or "unknown", 0) + 1
             by_prompt[r["prompt_version"] or "unknown"] = by_prompt.get(r["prompt_version"] or "unknown", 0) + 1
             by_status[r["status"] or "unknown"] = by_status.get(r["status"] or "unknown", 0) + 1
+
+        def breakdown(key: str) -> dict[str, dict[str, Any]]:
+            """Per-group aggregates so prompt versions / models can be
+            compared on cost, latency and refusal rate — not just counted.
+            A prompt change that halves cost but doubles refusals is only
+            visible here; the top-level averages hide it."""
+            groups: dict[str, list[Any]] = {}
+            for r in rows:
+                groups.setdefault(r[key] or "unknown", []).append(r)
+            out: dict[str, dict[str, Any]] = {}
+            for name in sorted(groups):
+                g = groups[name]
+                n = len(g)
+                g_cost = sum(float(r["cost_usd"]) for r in g)
+                g_lat = [float(r["latency_ms"]) for r in g]
+                refused = sum(1 for r in g if r["status"] == "refused")
+                errors = sum(1 for r in g if r["status"] == "error")
+                out[name] = {
+                    "requests": n,
+                    "refused": refused,
+                    "errors": errors,
+                    "refusal_rate": round(refused / n, 4),
+                    "error_rate": round(errors / n, 4),
+                    "total_tokens_in": sum(int(r["tokens_in"]) for r in g),
+                    "total_tokens_out": sum(int(r["tokens_out"]) for r in g),
+                    "total_cost_usd": round(g_cost, 6),
+                    "avg_cost_usd_per_request": round(g_cost / n, 6),
+                    "latency_ms": {
+                        "p50": percentile(g_lat, 50),
+                        "p95": percentile(g_lat, 95),
+                    },
+                }
+            return out
+
         return {
             "total_requests": total,
             "total_tokens_in": tokens_in,
@@ -357,6 +391,10 @@ class TraceStore:
             "by_model": by_model,
             "by_prompt_version": by_prompt,
             "by_status": by_status,
+            "breakdowns": {
+                "model": breakdown("model"),
+                "prompt_version": breakdown("prompt_version"),
+            },
             "pricing_checked": PRICING_CHECKED,
             "pricing_usd_per_1m": PRICING,
         }
