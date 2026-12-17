@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**77 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**83 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -35,6 +35,7 @@ everything around it:
 | Drift detection (prompt change → score change) | ✅ `scripts/drift.py` | ❌ none |
 | Prompt registry / versioning | ✅ v1 + v2 ablation | ❌ none |
 | Langfuse-compatible export (JSONL + SDK) | ✅ no account needed | ❌ none |
+| Trace retention (age / row cap, opt-in) | ✅ `TRACE_RETENTION_DAYS` / `TRACE_MAX_TRACES` | ❌ none |
 
 ## Live demo
 
@@ -306,7 +307,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**77 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**83 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -390,7 +391,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 77 tests: traces, cost, percentiles, alerts, dashboard, eval, drift, prompts, exporter, streaming
+tests/             # 83 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
@@ -398,9 +399,12 @@ Dockerfile / docker-compose.yml
 ## Limits that still exist (honest list)
 
 - **Traces live in local SQLite.** That is a demo store: single file,
-  no replication, no retention policy, no auth on `/traces`. A
-  production deployment needs Langfuse Cloud (or Postgres + OTLP) as
-  the backend — the exporter is built for exactly that move.
+  no replication, no auth on `/traces`. Retention is opt-in
+  (`TRACE_RETENTION_DAYS` / `TRACE_MAX_TRACES`, pruned on every save,
+  spans included; off by default so `/metrics` history is never
+  silently truncated, and eval runs are never pruned) — but a
+  production deployment still needs Langfuse Cloud (or Postgres +
+  OTLP) as the backend; the exporter is built for exactly that move.
 - **Cost is an estimate from public list prices**, not a bill; token
   counts are provider-reported when available, otherwise the len/4
   estimate (labelled in every trace).

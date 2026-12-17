@@ -6,7 +6,10 @@ What this module owns (and what it deliberately does NOT own)
   spans (``retrieve`` / ``llm`` / ``tool_call`` / ``guardrail``).
 - Persistence: a local SQLite database (``traces.db``). This is the
   demo-grade store — it is NOT a production backend (no replication,
-  no retention policy, single-file). Langfuse Cloud is the production
+  single-file). It does have an opt-in retention policy (age and/or
+  row cap, see :class:`TraceStore`) because traces store the raw
+  question and answer: keeping them forever is a privacy and disk
+  problem, not just clutter. Langfuse Cloud is the production
   backend; this module exports to it (see :class:`LangfuseExporter`).
 - Token / cost / latency accounting: token counts come from the LLM
   provider's ``usageMetadata`` when the provider returns it, otherwise
@@ -218,9 +221,31 @@ CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans(trace_id);
 class TraceStore:
     """Thread-safe SQLite store. One connection per instance, guarded
     by a lock — the app is single-process (uvicorn default), which is
-    all this store promises to support."""
+    all this store promises to support.
 
-    def __init__(self, db_path: str | Path):
+    Retention is opt-in: ``retention_days`` deletes traces older than
+    that many days, ``max_traces`` keeps only the newest that many
+    traces; both run on every :meth:`save_trace` (and on demand via
+    :meth:`prune_traces`), spans included. The default (both ``None``)
+    keeps everything, so an upgrade never silently truncates the
+    history ``/metrics`` aggregates over — turning retention on is a
+    deliberate operator choice, and it does shrink those aggregates
+    to the retained window. Eval runs are never pruned: they are few,
+    carry no raw user text, and drift detection compares across them.
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        retention_days: float | None = None,
+        max_traces: int | None = None,
+    ):
+        if retention_days is not None and retention_days <= 0:
+            raise ValueError("retention_days must be positive")
+        if max_traces is not None and max_traces <= 0:
+            raise ValueError("max_traces must be positive")
+        self.retention_days = retention_days
+        self.max_traces = max_traces
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -229,6 +254,51 @@ class TraceStore:
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._conn.commit()
+
+    def _prune_locked(self, now: float) -> int:
+        """Delete traces outside the retention policy. Caller holds
+        the lock and commits. Returns how many traces were deleted."""
+        doomed: list[str] = []
+        if self.retention_days is not None:
+            cutoff = now - self.retention_days * 86_400
+            doomed += [
+                r["trace_id"]
+                for r in self._conn.execute(
+                    "SELECT trace_id FROM traces WHERE created_at < ?",
+                    (cutoff,),
+                ).fetchall()
+            ]
+        if self.max_traces is not None:
+            # Newest first; trace_id breaks created_at ties so the
+            # survivor set is deterministic, not insertion-order luck.
+            doomed += [
+                r["trace_id"]
+                for r in self._conn.execute(
+                    "SELECT trace_id FROM traces"
+                    " ORDER BY created_at DESC, trace_id DESC"
+                    " LIMIT -1 OFFSET ?",
+                    (self.max_traces,),
+                ).fetchall()
+            ]
+        doomed = sorted(set(doomed))
+        if not doomed:
+            return 0
+        placeholders = ",".join("?" for _ in doomed)
+        self._conn.execute(
+            f"DELETE FROM spans WHERE trace_id IN ({placeholders})", doomed
+        )
+        self._conn.execute(
+            f"DELETE FROM traces WHERE trace_id IN ({placeholders})", doomed
+        )
+        return len(doomed)
+
+    def prune_traces(self, now: float | None = None) -> int:
+        """Apply the retention policy now; returns traces deleted.
+        A no-op returning 0 when no policy is configured."""
+        with self._lock:
+            deleted = self._prune_locked(time.time() if now is None else now)
+            self._conn.commit()
+        return deleted
 
     # -- traces ------------------------------------------------------
     def save_trace(self, trace: Trace) -> None:
@@ -260,6 +330,10 @@ class TraceStore:
                         span.duration_ms, json.dumps(span.attributes, ensure_ascii=False),
                     ),
                 )
+            # Same transaction as the insert: a crash cannot leave the
+            # store over its retention cap, and no background job is
+            # needed for a single-process store. No-op when unconfigured.
+            self._prune_locked(time.time())
             self._conn.commit()
 
     def get_trace(self, trace_id: str) -> dict[str, Any] | None:

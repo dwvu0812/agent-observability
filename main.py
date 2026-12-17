@@ -119,6 +119,16 @@ logger.propagate = False
 # ---------------------------------------------------------------------------
 
 
+def _env_optional_float(name: str) -> float | None:
+    raw = os.getenv(name)
+    return float(raw) if raw else None
+
+
+def _env_optional_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    return int(raw) if raw else None
+
+
 @dataclass
 class Settings:
     openai_api_key: str | None = field(
@@ -183,6 +193,15 @@ class Settings:
     trace_db_path: str = field(
         default_factory=lambda: os.getenv("TRACE_DB_PATH", "./traces.db")
     )
+    # Trace retention, opt-in (unset = keep everything): traces hold
+    # the raw question/answer, so a real deployment should set at
+    # least one. Pruning shrinks /metrics to the retained window.
+    trace_retention_days: float | None = field(
+        default_factory=lambda: _env_optional_float("TRACE_RETENTION_DAYS")
+    )
+    trace_max_traces: int | None = field(
+        default_factory=lambda: _env_optional_int("TRACE_MAX_TRACES")
+    )
     prompt_version: str = field(
         default_factory=lambda: os.getenv("PROMPT_VERSION", DEFAULT_PROMPT_VERSION)
     )
@@ -246,7 +265,11 @@ _langfuse_exporter: LangfuseExporter | None = None
 def get_trace_store() -> TraceStore:
     global _trace_store
     if _trace_store is None:
-        _trace_store = TraceStore(settings.trace_db_path)
+        _trace_store = TraceStore(
+            settings.trace_db_path,
+            retention_days=settings.trace_retention_days,
+            max_traces=settings.trace_max_traces,
+        )
     return _trace_store
 
 
