@@ -478,22 +478,39 @@ class TraceStore:
         *,
         p95_latency_threshold_ms: float,
         avg_cost_threshold_usd: float,
+        error_rate_threshold: float = 0.05,
+        refusal_rate_threshold: float = 0.30,
+        min_samples: int = 20,
         limit: int = 20,
     ) -> dict[str, Any]:
         """Threshold checks over stored traces, with the traces to inspect.
 
-        Two aggregate checks decide ``status``: p95 latency and average
-        cost per request. ``flagged_traces`` is deliberately separate:
+        Four aggregate checks decide ``status``: p95 latency, average
+        cost per request, error rate, and refusal rate. The two rate
+        checks only breach once at least ``min_samples`` traces are
+        stored — 1 error in 1 request is 100%, and paging on that
+        teaches operators to ignore the alert; below the floor the
+        check reports ``evaluated: False`` with the observed rate
+        still shown. ``flagged_traces`` is deliberately separate:
         an individual trace can exceed a threshold while the aggregate
         is still healthy, and that trace is exactly what an operator
-        needs to drill into before the aggregate breaches. Flagged
-        traces are ordered by their worst threshold ratio, so the most
-        extreme offender comes first.
+        needs to drill into before the aggregate breaches. Error
+        traces are always flagged (reason ``error``); refusals are
+        not, because refusing is often the correct behaviour — only
+        a rising refusal *rate* is a signal. Flagged traces are
+        ordered by their worst threshold ratio, so the most extreme
+        offender comes first.
         """
         if p95_latency_threshold_ms <= 0:
             raise ValueError("p95_latency_threshold_ms must be positive")
         if avg_cost_threshold_usd <= 0:
             raise ValueError("avg_cost_threshold_usd must be positive")
+        if not 0 < error_rate_threshold <= 1:
+            raise ValueError("error_rate_threshold must be in (0, 1]")
+        if not 0 < refusal_rate_threshold <= 1:
+            raise ValueError("refusal_rate_threshold must be in (0, 1]")
+        if min_samples < 1:
+            raise ValueError("min_samples must be at least 1")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT trace_id, question, model, prompt_version, status,"
@@ -521,6 +538,23 @@ class TraceStore:
                 "breached": avg_cost > avg_cost_threshold_usd,
             },
         ]
+        for name, status_name, threshold in (
+            ("error_rate", "error", error_rate_threshold),
+            ("refusal_rate", "refused", refusal_rate_threshold),
+        ):
+            count = sum(1 for r in rows if r["status"] == status_name)
+            rate = count / total if total else 0.0
+            evaluated = total >= min_samples
+            checks.append({
+                "name": name,
+                "observed": round(rate, 4),
+                "threshold": threshold,
+                "breached": evaluated and rate > threshold,
+                "count": count,
+                "samples": total,
+                "min_samples": min_samples,
+                "evaluated": evaluated,
+            })
         flagged: list[dict[str, Any]] = []
         for r in rows:
             latency = float(r["latency_ms"])
@@ -530,6 +564,8 @@ class TraceStore:
                 reasons.append("latency")
             if cost > avg_cost_threshold_usd:
                 reasons.append("cost")
+            if r["status"] == "error":
+                reasons.append("error")
             if not reasons:
                 continue
             flagged.append({

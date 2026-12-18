@@ -213,6 +213,15 @@ class Settings:
             os.getenv("ALERT_AVG_COST_USD_PER_REQUEST", "0.01")
         )
     )
+    alert_error_rate: float = field(
+        default_factory=lambda: float(os.getenv("ALERT_ERROR_RATE", "0.05"))
+    )
+    alert_refusal_rate: float = field(
+        default_factory=lambda: float(os.getenv("ALERT_REFUSAL_RATE", "0.30"))
+    )
+    alert_min_samples: int = field(
+        default_factory=lambda: int(os.getenv("ALERT_MIN_SAMPLES", "20"))
+    )
     langfuse_public_key: str | None = field(
         default_factory=lambda: os.getenv("LANGFUSE_PUBLIC_KEY") or None
     )
@@ -1861,14 +1870,19 @@ def metrics():
 def alerts(
     p95_latency_threshold_ms: float | None = Query(default=None, gt=0),
     avg_cost_threshold_usd: float | None = Query(default=None, gt=0),
+    error_rate_threshold: float | None = Query(default=None, gt=0, le=1),
+    refusal_rate_threshold: float | None = Query(default=None, gt=0, le=1),
+    min_samples: int | None = Query(default=None, ge=1),
     limit: int = Query(default=20, ge=0, le=200),
 ):
     """Trace-based alerting over stored traces.
 
-    Aggregate p95 latency and average cost/request are checked against
-    thresholds (env defaults, overridable per call); the response also
-    lists individual traces over either threshold, worst first, so an
-    operator can drill into the offenders via ``GET /traces/{id}``.
+    Aggregate p95 latency, average cost/request, error rate, and
+    refusal rate are checked against thresholds (env defaults,
+    overridable per call; rate checks need ``min_samples`` traces
+    before they can breach); the response also lists individual
+    traces over a threshold or in error, worst first, so an operator
+    can drill into the offenders via ``GET /traces/{id}``.
     """
     return get_trace_store().alerts(
         p95_latency_threshold_ms=(
@@ -1880,6 +1894,19 @@ def alerts(
             avg_cost_threshold_usd
             if avg_cost_threshold_usd is not None
             else settings.alert_avg_cost_usd_per_request
+        ),
+        error_rate_threshold=(
+            error_rate_threshold
+            if error_rate_threshold is not None
+            else settings.alert_error_rate
+        ),
+        refusal_rate_threshold=(
+            refusal_rate_threshold
+            if refusal_rate_threshold is not None
+            else settings.alert_refusal_rate
+        ),
+        min_samples=(
+            min_samples if min_samples is not None else settings.alert_min_samples
         ),
         limit=limit,
     )

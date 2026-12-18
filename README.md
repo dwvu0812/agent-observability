@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**83 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**87 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -29,7 +29,7 @@ everything around it:
 | Per-request trace (retrieve / LLM / tool / guardrail spans) | ✅ every `/chat` request | ❌ none |
 | Token + cost + latency per request, p50/p95 | ✅ `GET /metrics` | ❌ none |
 | Dashboard with trace drill-down + eval over time | ✅ `GET /dashboard` | ❌ none |
-| Trace-based alerting (p95 latency / avg cost thresholds) | ✅ `GET /alerts` | ❌ none |
+| Trace-based alerting (p95 latency / avg cost / error-rate / refusal-rate thresholds) | ✅ `GET /alerts` | ❌ none |
 | Eval-as-dataset with run history | ✅ 34 cases, stored runs | script only, no history |
 | LLM-as-judge for open-ended questions | ✅ `--judge` | ❌ none |
 | Drift detection (prompt change → score change) | ✅ `scripts/drift.py` | ❌ none |
@@ -98,7 +98,7 @@ docker compose up --build
 | `GET /traces` | Most recent traces (newest first), each with its spans. |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
 | `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. |
-| `GET /alerts` | Aggregate p95-latency and avg-cost/request checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, overridable per call), plus individual traces over either threshold, worst first. |
+| `GET /alerts` | Aggregate p95-latency, avg-cost/request, error-rate, and refusal-rate checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, `ALERT_ERROR_RATE=0.05`, `ALERT_REFUSAL_RATE=0.30`, `ALERT_MIN_SAMPLES=20`, overridable per call; rate checks cannot breach below the sample floor), plus individual traces over a threshold or in error, worst first. |
 | `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). |
 | `GET /prompts` | The versioned prompt registry. |
@@ -162,11 +162,19 @@ customer question ──► order id? ──yes──► tool_call span ──�
 - **Dashboard:** plain server-rendered HTML — totals, p50/p95, avg
   cost/request, token totals, eval score over time, and the 20 most
   recent traces, each expandable to its spans. No build step.
-- **Alerting** (`GET /alerts`): two aggregate checks — p95 latency and
-  average cost/request — against env-configured thresholds
-  (`ALERT_P95_LATENCY_MS`, `ALERT_AVG_COST_USD_PER_REQUEST`),
-  overridable per call. The response lists individual traces over
-  either threshold with their reasons (`latency` / `cost`), worst
+- **Alerting** (`GET /alerts`): four aggregate checks — p95 latency,
+  average cost/request, error rate, and refusal rate — against
+  env-configured thresholds (`ALERT_P95_LATENCY_MS`,
+  `ALERT_AVG_COST_USD_PER_REQUEST`, `ALERT_ERROR_RATE`,
+  `ALERT_REFUSAL_RATE`), overridable per call. The rate checks only
+  breach once `ALERT_MIN_SAMPLES` (default 20) traces are stored:
+  1 error in 1 request is 100%, and paging on that teaches operators
+  to ignore the alert — below the floor they report
+  `evaluated: false` with the observed rate still shown. The
+  response lists individual traces over a threshold or in error
+  with their reasons (`latency` / `cost` / `error`; refusals are
+  never flagged individually — refusing is often correct, only a
+  rising rate is a signal), worst
   threshold ratio first, so an offender is visible before the
   aggregate breaches. It reports; it does not page anyone — wiring
   the `alert` status to a pager/webhook is the deployer's job.
@@ -307,7 +315,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**83 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**87 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -391,7 +399,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 83 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming
+tests/             # 87 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

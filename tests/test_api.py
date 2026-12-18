@@ -283,6 +283,49 @@ def test_alerts_endpoint_threshold_overrides(monkeypatch):
     assert client.get(
         "/alerts", params={"p95_latency_threshold_ms": 0}
     ).status_code == 422
+    assert client.get(
+        "/alerts", params={"error_rate_threshold": 1.5}
+    ).status_code == 422
+
+
+def test_alerts_endpoint_rate_threshold_overrides(monkeypatch):
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    client.post("/chat", json={"question": "Where is my order #1001?"})
+    client.post("/chat", json={"question": "Is shipping free?"})
+
+    # Default min_samples=20: rate checks report but cannot breach on
+    # two requests, however strict the threshold.
+    guarded = client.get(
+        "/alerts",
+        params={
+            "p95_latency_threshold_ms": 60000,
+            "avg_cost_threshold_usd": 1,
+            "refusal_rate_threshold": 0.01,
+        },
+    ).json()
+    checks = {c["name"]: c for c in guarded["checks"]}
+    assert checks["refusal_rate"]["evaluated"] is False
+    assert guarded["status"] == "ok"
+
+    # Lowering the floor per call evaluates the same traces: the
+    # order lookup is not a refusal, so a 1% refusal threshold still
+    # holds only if at most 0 of 2 refused - assert against the
+    # observed rate rather than assuming either trace's status.
+    evaluated = client.get(
+        "/alerts",
+        params={
+            "p95_latency_threshold_ms": 60000,
+            "avg_cost_threshold_usd": 1,
+            "refusal_rate_threshold": 0.01,
+            "min_samples": 2,
+        },
+    ).json()
+    checks = {c["name"]: c for c in evaluated["checks"]}
+    assert checks["refusal_rate"]["evaluated"] is True
+    assert checks["refusal_rate"]["samples"] == 2
+    assert checks["refusal_rate"]["breached"] is (
+        checks["refusal_rate"]["observed"] > 0.01
+    )
 
 
 def test_follow_up_resolves_product_from_history(monkeypatch):

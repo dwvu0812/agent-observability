@@ -293,6 +293,16 @@ def test_alerts_empty_store_and_invalid_thresholds(tmp_path):
     for kwargs in (
         {"p95_latency_threshold_ms": 0, "avg_cost_threshold_usd": 0.01},
         {"p95_latency_threshold_ms": 5000, "avg_cost_threshold_usd": -1},
+        {
+            "p95_latency_threshold_ms": 5000,
+            "avg_cost_threshold_usd": 0.01,
+            "error_rate_threshold": 1.5,
+        },
+        {
+            "p95_latency_threshold_ms": 5000,
+            "avg_cost_threshold_usd": 0.01,
+            "min_samples": 0,
+        },
     ):
         try:
             store.alerts(**kwargs)
@@ -300,3 +310,73 @@ def test_alerts_empty_store_and_invalid_thresholds(tmp_path):
             pass
         else:
             raise AssertionError(f"expected ValueError for {kwargs}")
+
+
+def test_alerts_error_rate_breach_flags_error_traces(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(18):
+        store.save_trace(Trace(question=f"ok{i}", latency_ms=100, cost_usd=0.0))
+    for i in range(2):
+        store.save_trace(
+            Trace(question=f"boom{i}", status="error", latency_ms=100, cost_usd=0.0)
+        )
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01
+    )
+
+    # 2/20 = 10% errors > 5% default, at exactly the sample floor.
+    assert result["status"] == "alert"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["error_rate"]["observed"] == 0.1
+    assert checks["error_rate"]["count"] == 2
+    assert checks["error_rate"]["evaluated"] is True
+    assert checks["error_rate"]["breached"] is True
+    assert checks["refusal_rate"]["breached"] is False
+    assert [t["question"] for t in result["flagged_traces"]] == ["boom0", "boom1"]
+    assert all(t["reasons"] == ["error"] for t in result["flagged_traces"])
+
+
+def test_alerts_refusal_rate_breach_without_flagging_refusals(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(12):
+        store.save_trace(Trace(question=f"ok{i}", latency_ms=100, cost_usd=0.0))
+    for i in range(8):
+        store.save_trace(
+            Trace(question=f"no{i}", status="refused", latency_ms=100, cost_usd=0.0)
+        )
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01
+    )
+
+    # 8/20 = 40% refusals > 30% default: the rate alerts, but a single
+    # refusal is correct behaviour, so none is flagged individually.
+    assert result["status"] == "alert"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["refusal_rate"]["observed"] == 0.4
+    assert checks["refusal_rate"]["breached"] is True
+    assert checks["error_rate"]["breached"] is False
+    assert result["flagged_traces"] == []
+
+
+def test_alerts_rate_checks_wait_for_min_samples(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(
+        Trace(question="only one, and it failed", status="error",
+              latency_ms=100, cost_usd=0.0)
+    )
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01
+    )
+
+    # 100% error rate on a single request must not page anyone; the
+    # observed rate is still reported, marked not evaluated. The
+    # error trace itself is still flagged for drill-down.
+    assert result["status"] == "ok"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["error_rate"]["observed"] == 1.0
+    assert checks["error_rate"]["evaluated"] is False
+    assert checks["error_rate"]["breached"] is False
+    assert [t["reasons"] for t in result["flagged_traces"]] == [["error"]]
