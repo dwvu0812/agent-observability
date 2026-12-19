@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**104 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**106 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -99,7 +99,7 @@ docker compose up --build
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
 | `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. |
 | `GET /alerts` | Aggregate p95-latency, avg-cost/request, error-rate, and refusal-rate checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, `ALERT_ERROR_RATE=0.05`, `ALERT_REFUSAL_RATE=0.30`, `ALERT_MIN_SAMPLES=20`, overridable per call; rate checks cannot breach below the sample floor), plus individual traces over a threshold or in error, worst first. |
-| `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework. |
+| `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework.  Every stored trace/eval field is HTML-escaped before interpolation — traces carry client-supplied values verbatim (e.g. `prompt_version` as-requested), so the dashboard must not turn them into stored XSS. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). |
 | `GET /prompts` | The versioned prompt registry. |
 | `POST /admin/docs` | Upload or replace a knowledge-base doc and re-index it. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
@@ -315,7 +315,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**104 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**106 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -399,7 +399,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 104 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 106 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

@@ -213,6 +213,59 @@ def test_dashboard_renders(monkeypatch):
     assert "retrieve" in html and "llm" in html  # spans visible
 
 
+def test_dashboard_escapes_client_supplied_prompt_version(monkeypatch):
+    # prompt_version is recorded as-requested in the trace (a typo stays
+    # visible) - so the dashboard must escape it, or any chat client can
+    # store a script that runs in the operator's browser.
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
+    payload = "<script>alert(1)</script>"
+    body = client.post(
+        "/chat", json={"question": "Is shipping free?", "prompt_version": payload}
+    ).json()
+    assert body["prompt_version"] == payload  # still recorded as-requested
+    html = client.get("/dashboard").text
+    assert payload not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+
+def test_dashboard_escapes_eval_and_span_fields():
+    # Eval rows and span names come from stored records too; none of
+    # them may reach the page as raw HTML.
+    metrics = {
+        "total_requests": 1,
+        "latency_ms": {"p50": 1.0, "p95": 2.0},
+        "avg_cost_usd_per_request": 0.0,
+        "total_cost_usd": 0.0,
+        "total_tokens_in": 0,
+        "total_tokens_out": 0,
+        "eval_runs": [{
+            "run_id": "<img src=x onerror=alert(1)>",
+            "mode": "<b>live</b>",
+            "prompt_version": "<i>v9</i>",
+            "passed": 1, "total": 1, "accuracy": 1.0,
+            "judge_passed": 0, "judge_total": 0,
+        }],
+    }
+    traces = [{
+        "trace_id": "<svg onload=alert(1)>",
+        "status": "<u>ok</u>",
+        "prompt_version": "v1",
+        "question": "q?",
+        "answer": "a.",
+        "latency_ms": 1.0,
+        "cost_usd": 0.0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "spans": [{"name": "<s>llm</s>", "duration_ms": 1.0, "attributes": {}}],
+    }]
+    html = main._dashboard_html(metrics, traces)
+    for raw in ("<img src=x", "<b>live</b>", "<i>v9</i>", "<svg onload",
+                "<u>ok</u>", "<s>llm</s>"):
+        assert raw not in html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+    assert "&lt;s&gt;llm&lt;/s&gt;" in html
+
+
 def test_export_traces_endpoint(monkeypatch):
     client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=FakeProvider())
     body = client.post("/chat", json={"question": "Is shipping free?"}).json()

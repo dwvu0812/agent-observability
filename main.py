@@ -2008,6 +2008,10 @@ def list_prompts():
     return {"default": DEFAULT_PROMPT_VERSION, "versions": list_versions()}
 
 
+# Every stored string interpolated below is HTML-escaped: traces carry
+# client-supplied fields verbatim (prompt_version is recorded
+# as-requested so a typo stays visible), so an unescaped field would be
+# stored XSS in the operator's browser via POST /chat -> GET /dashboard.
 def _dashboard_html(m: dict[str, Any], traces: list[dict[str, Any]]) -> str:
     """Server-rendered dashboard. No build step, no JS framework:
     plain HTML + a little inline CSS, readable with curl."""
@@ -2016,21 +2020,23 @@ def _dashboard_html(m: dict[str, Any], traces: list[dict[str, Any]]) -> str:
     eval_rows = ""
     for r in m.get("eval_runs", []):
         eval_rows += (
-            f"<tr><td>{r['run_id']}</td><td>{r['mode']}</td>"
-            f"<td>{r['prompt_version']}</td>"
+            f"<tr><td>{_html_escape(str(r['run_id']))}</td>"
+            f"<td>{_html_escape(str(r['mode']))}</td>"
+            f"<td>{_html_escape(str(r['prompt_version']))}</td>"
             f"<td>{r['passed']}/{r['total']} ({100 * r['accuracy']:.0f}%)</td>"
             f"<td>{r['judge_passed']}/{r['judge_total']} judge</td></tr>"
         )
     trace_rows = ""
     for t in traces:
         spans = "".join(
-            f"<li><b>{s['name']}</b> — {s['duration_ms']:.0f} ms"
+            f"<li><b>{_html_escape(str(s['name']))}</b> — {s['duration_ms']:.0f} ms"
             f"<br><small>{_html_escape(json.dumps(s['attributes'], ensure_ascii=False)[:400])}</small></li>"
             for s in t.get("spans", [])
         )
         trace_rows += (
-            f"<details><summary><code>{t['trace_id'][:12]}</code> "
-            f"[{t['status']}] {t.get('prompt_version', '')} "
+            f"<details><summary><code>{_html_escape(str(t['trace_id'][:12]))}</code> "
+            f"[{_html_escape(str(t['status']))}] "
+            f"{_html_escape(str(t.get('prompt_version', '')))} "
             f"{_html_escape(t.get('question', '')[:80])} — "
             f"{t.get('latency_ms', 0):.0f} ms, "
             f"${t.get('cost_usd', 0):.6f}, "
