@@ -129,6 +129,13 @@ def _env_optional_int(name: str) -> int | None:
     return int(raw) if raw else None
 
 
+# Hard abuse ceiling for one chat message. The operator cap is
+# MAX_QUESTION_LENGTH (default 2000), enforced in _chat_events; the
+# request models only keep this ceiling so raising the env var above
+# 2000 actually works instead of dying on a hardcoded model limit.
+ABSOLUTE_MAX_QUESTION_LENGTH = 100_000
+
+
 @dataclass
 class Settings:
     openai_api_key: str | None = field(
@@ -233,6 +240,34 @@ class Settings:
             "LANGFUSE_HOST", "https://cloud.langfuse.com"
         )
     )
+
+    def __post_init__(self) -> None:
+        # Fail at startup, not per request: a non-positive cap, rate
+        # limit, timeout or top-k silently breaks every chat, and an
+        # out-of-range alert rate only surfaces as a 500 from /alerts.
+        if not 1 <= self.max_question_length <= ABSOLUTE_MAX_QUESTION_LENGTH:
+            raise ValueError(
+                "MAX_QUESTION_LENGTH must be between 1 and "
+                f"{ABSOLUTE_MAX_QUESTION_LENGTH}"
+            )
+        if self.rate_limit_per_minute <= 0:
+            raise ValueError("RATE_LIMIT_PER_MINUTE must be positive")
+        if self.llm_timeout_seconds <= 0:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be positive")
+        if self.retrieval_top_k <= 0:
+            raise ValueError("RETRIEVAL_TOP_K must be positive")
+        if not 0 < self.alert_error_rate <= 1:
+            raise ValueError("ALERT_ERROR_RATE must be in (0, 1]")
+        if not 0 < self.alert_refusal_rate <= 1:
+            raise ValueError("ALERT_REFUSAL_RATE must be in (0, 1]")
+        if self.alert_min_samples < 1:
+            raise ValueError("ALERT_MIN_SAMPLES must be at least 1")
+        if self.alert_p95_latency_ms <= 0:
+            raise ValueError("ALERT_P95_LATENCY_MS must be positive")
+        if self.alert_avg_cost_usd_per_request < 0:
+            raise ValueError(
+                "ALERT_AVG_COST_USD_PER_REQUEST must not be negative"
+            )
 
     @property
     def llm_configured(self) -> bool:
@@ -398,7 +433,11 @@ class ChatMessage(BaseModel):
     document grounding still decides every price and policy."""
 
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=2000)
+    # Operator cap (MAX_QUESTION_LENGTH) is enforced per message in
+    # _chat_events; the model only keeps the abuse ceiling.
+    content: str = Field(
+        min_length=1, max_length=ABSOLUTE_MAX_QUESTION_LENGTH
+    )
 
     @field_validator("content")
     @classmethod
@@ -414,7 +453,9 @@ MAX_HISTORY_TURNS = 10
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=2000)
+    question: str = Field(
+        min_length=1, max_length=ABSOLUTE_MAX_QUESTION_LENGTH
+    )
     history: list[ChatMessage] = Field(
         default_factory=list, max_length=MAX_HISTORY_TURNS
     )
@@ -1445,6 +1486,22 @@ def _chat_events(
         raise HTTPException(
             status_code=400,
             detail=f"question longer than {settings.max_question_length} chars",
+        )
+    # History turns carry the same per-message operator cap, so a
+    # client cannot grow the prompt past 10 x MAX_QUESTION_LENGTH.
+    if any(
+        len(turn.content) > settings.max_question_length
+        for turn in payload.history
+    ):
+        trace.status = "error"
+        trace.answer = "history turn too long"
+        _finalize_trace(trace, started)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "history turn longer than "
+                f"{settings.max_question_length} chars"
+            ),
         )
 
     # 1) Order lookup first — deterministic, no LLM involved, works
