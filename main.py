@@ -62,7 +62,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from openai import OpenAI
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.observability import (
     LangfuseExporter,
@@ -432,6 +432,8 @@ class ChatMessage(BaseModel):
     source of shop facts: the prompt labels it as such, and catalog /
     document grounding still decides every price and policy."""
 
+    model_config = ConfigDict(extra="forbid")
+
     role: Literal["user", "assistant"]
     # Operator cap (MAX_QUESTION_LENGTH) is enforced per message in
     # _chat_events; the model only keeps the abuse ceiling.
@@ -453,6 +455,12 @@ MAX_HISTORY_TURNS = 10
 
 
 class ChatRequest(BaseModel):
+    # Unknown fields 422 instead of being silently dropped: a client
+    # sending "histroy" would otherwise get an answer built without
+    # its conversation, and "promptVersion" would trace as the
+    # default prompt while the operator believes v2 was tested.
+    model_config = ConfigDict(extra="forbid")
+
     question: str = Field(
         min_length=1, max_length=ABSOLUTE_MAX_QUESTION_LENGTH
     )
@@ -512,6 +520,8 @@ class ReadyResponse(BaseModel):
 
 
 class AdminDocRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     filename: str
     content: str
 

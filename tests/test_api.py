@@ -628,3 +628,55 @@ def test_chat_stream_disconnect_persists_cancelled_trace(monkeypatch):
     llm = next(s for s in traces[0]["spans"] if s["name"] == "llm")
     assert llm["attributes"]["cancelled"] is True
     assert llm["attributes"]["stream_chunks"] == 1
+
+
+def test_chat_rejects_unknown_fields(monkeypatch):
+    """A misspelled "histroy" must 422 naming the field, not return a
+    200 answer built without the conversation the client sent."""
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat", json={
+        "question": "What sizes does it come in?",
+        "histroy": [{"role": "user", "content": "Tell me about the jacket"}],
+    })
+    assert resp.status_code == 422
+    assert "histroy" in resp.text
+
+
+def test_chat_rejects_misspelled_prompt_version_field(monkeypatch):
+    """ "promptVersion" must not silently trace as the default prompt
+    while the operator believes another version was tested."""
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat", json={
+        "question": "How long is shipping?", "promptVersion": "v2",
+    })
+    assert resp.status_code == 422
+    assert "promptVersion" in resp.text
+
+
+def test_chat_stream_rejects_unknown_fields(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat/stream", json={
+        "question": "How long is shipping?", "stream": True,
+    })
+    assert resp.status_code == 422
+    assert "stream" in resp.text
+
+
+def test_chat_rejects_unknown_field_inside_history_turn(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat", json={
+        "question": "What sizes does it come in?",
+        "history": [{"role": "user", "content": "The jacket",
+                     "timestamp": "2026-12-20"}],
+    })
+    assert resp.status_code == 422
+    assert "timestamp" in resp.text
+
+
+def test_admin_docs_rejects_unknown_fields(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/admin/docs", json={
+        "filename": "note.md", "content": "# hi", "replace": True,
+    })
+    assert resp.status_code == 422
+    assert "replace" in resp.text
