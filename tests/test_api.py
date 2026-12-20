@@ -680,3 +680,34 @@ def test_admin_docs_rejects_unknown_fields(monkeypatch):
     })
     assert resp.status_code == 422
     assert "replace" in resp.text
+
+
+def test_traces_rejects_out_of_range_limit(monkeypatch):
+    """limit used to be silently clamped (0 -> 1, 10000 -> 200), so a
+    buggy client got a 200 and never learned its page size was wrong.
+    Out-of-range now 422s, matching /alerts."""
+    client, _ = make_client(monkeypatch)
+    for bad in (0, -1, 201):
+        resp = client.get("/traces", params={"limit": bad})
+        assert resp.status_code == 422, bad
+        assert "limit" in resp.text
+    assert client.get("/traces", params={"limit": 200}).status_code == 200
+
+
+def test_export_traces_rejects_out_of_range_limit(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    for bad in (0, -5, 1001):
+        resp = client.get("/export/traces", params={"limit": bad})
+        assert resp.status_code == 422, bad
+        assert "limit" in resp.text
+    assert client.get(
+        "/export/traces", params={"limit": 1000}).status_code == 200
+
+
+def test_traces_limit_still_bounds_the_page(monkeypatch):
+    """A valid limit still caps how many traces come back."""
+    client, _ = make_client(monkeypatch)
+    client.post("/chat", json={"question": "How long is shipping?"})
+    client.post("/chat", json={"question": "What sizes does it come in?"})
+    traces = client.get("/traces", params={"limit": 1}).json()["traces"]
+    assert len(traces) == 1

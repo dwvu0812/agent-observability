@@ -1893,9 +1893,13 @@ def chat_stream(
 
 
 @app.get("/traces")
-def list_traces(limit: int = 50):
-    """Most recent traces (newest first), each with its spans."""
-    return {"traces": get_trace_store().list_traces(limit=max(1, min(limit, 200)))}
+def list_traces(limit: int = Query(default=50, ge=1, le=200)):
+    """Most recent traces (newest first), each with its spans.
+
+    Out-of-range limits 422 instead of being silently clamped: a
+    client asking for limit=0 or limit=10000 has a bug, and quietly
+    returning 1 or 200 traces hides it (same rule as /alerts)."""
+    return {"traces": get_trace_store().list_traces(limit=limit)}
 
 
 @app.get("/traces/{trace_id}")
@@ -1980,12 +1984,12 @@ def alerts(
 
 
 @app.get("/export/traces")
-def export_traces(limit: int = 200):
+def export_traces(limit: int = Query(default=200, ge=1, le=1000)):
     """Download stored traces as JSONL in Langfuse ingestion-API
     format (one event per line: trace-create + span-create). The same
     file can be replayed into Langfuse Cloud — see README."""
     store = get_trace_store()
-    rows = store.list_traces(limit=max(1, min(limit, 1000)))
+    rows = store.list_traces(limit=limit)
     traces = []
     for row in rows:
         spans = [Span(name=s["name"], started_at=s["started_at"],
