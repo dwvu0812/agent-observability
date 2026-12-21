@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**116 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**119 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -316,14 +316,18 @@ sibling repos.
   retried with exponential backoff, up to 3 attempts, 60s timeout.
   A 400 from the provider is not retried.
 - **Observability:** structured JSON logs, `X-Request-ID` on every
-  response, `/health` + `/ready`, per-request traces in SQLite,
+  response (a client-supplied id is honoured only if it is a bounded
+  `[A-Za-z0-9._:-]` token of at most 128 chars — it is stored on the
+  trace row and in every log line, so anything else is replaced with a
+  generated UUID instead of being echoed and persisted verbatim),
+  `/health` + `/ready`, per-request traces in SQLite,
   Langfuse-compatible JSONL export.
 - **Safety:** rate limit 60 req/min per IP on `/chat` (429 with
   `Retry-After`), CORS allow-list via env, generic 500 handler that
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**116 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**119 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -407,7 +411,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 116 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 119 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

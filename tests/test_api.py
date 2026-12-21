@@ -5,6 +5,7 @@ order — must create exactly one trace with the right spans.
 """
 
 import json
+import uuid
 
 import main
 from tests.conftest import (
@@ -37,6 +38,50 @@ def test_health_and_ready(monkeypatch):
     assert client.get("/health").json()["status"] == "ok"
     ready = client.get("/ready").json()
     assert ready["status"] in ("ok", "degraded")
+
+
+def test_valid_client_request_id_is_echoed(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    for raw, expected in [
+        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
+        ("svc.checkout:order_42", "svc.checkout:order_42"),
+        ("  padded-id  ", "padded-id"),
+        ("x" * 128, "x" * 128),
+    ]:
+        resp = client.get("/health", headers={"X-Request-ID": raw})
+        assert resp.headers["X-Request-ID"] == expected
+
+
+def test_overlong_client_request_id_is_replaced_not_echoed(monkeypatch):
+    # The id is stored on the trace row and in every log line, so an
+    # unbounded client value must not round-trip; the request itself
+    # still succeeds with a generated UUID.
+    client, _ = make_client(monkeypatch)
+    for raw in ("x" * 129, "x" * 5000):
+        resp = client.get("/health", headers={"X-Request-ID": raw})
+        assert resp.status_code == 200
+        echoed = resp.headers["X-Request-ID"]
+        assert echoed != raw
+        uuid.UUID(echoed)  # parseable generated id
+    # And the stored trace carries the generated id, not the raw header.
+    resp = client.post(
+        "/chat",
+        json={"question": "Where is my order #1001?"},
+        headers={"X-Request-ID": "y" * 5000},
+    )
+    trace = client.get(f"/traces/{resp.json()['trace_id']}").json()
+    assert trace["request_id"] == resp.headers["X-Request-ID"]
+    uuid.UUID(trace["request_id"])
+
+
+def test_unsafe_client_request_id_is_replaced_not_echoed(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    for raw in ("my id with spaces", "a\tb", 'a/b"c', "-leading-dash"):
+        resp = client.get("/health", headers={"X-Request-ID": raw})
+        assert resp.status_code == 200
+        echoed = resp.headers["X-Request-ID"]
+        assert echoed != raw
+        uuid.UUID(echoed)
 
 
 def test_order_lookup_creates_trace_with_tool_span(monkeypatch):

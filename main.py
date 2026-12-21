@@ -1358,9 +1358,27 @@ app.add_middleware(
 )
 
 
+# A client-supplied X-Request-ID is not just echoed: it lands in every
+# JSON log line for the request and is stored on the trace row (and its
+# JSONL export). Accepting it verbatim let one header bloat all three
+# without bound — a 5,000-char id round-tripped untouched, spaces and
+# tabs included. Only a bounded, log/DB-safe token is honoured (UUIDs,
+# ULIDs and dotted/colon ids all fit); anything else is replaced with a
+# generated UUID rather than rejecting the request, because the id is
+# observability plumbing, not part of the client's contract.
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+def _resolve_request_id(raw: str | None) -> str:
+    candidate = (raw or "").strip()
+    if _REQUEST_ID_RE.fullmatch(candidate):
+        return candidate
+    return str(uuid.uuid4())
+
+
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request_id = _resolve_request_id(request.headers.get("X-Request-ID"))
     request_id_var.set(request_id)
     response = await call_next(request)
     response.headers["X-Request-ID"] = request_id
