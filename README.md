@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**114 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**116 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -93,7 +93,7 @@ docker compose up --build
 | `GET /ready` | Readiness: is an LLM configured, is retrieval available? |
 | `POST /chat {"question": "...", "prompt_version": "v1"}` | Answers in English. Returns `answer`, `citations`, `model`, `retrieved`, plus `order` / `products` when relevant — and `trace_id`, `prompt_version`, `tokens_in/out`, `cost_usd`, `latency_ms`. |
 | `POST /chat/stream` | Same body as `/chat`, Server-Sent Events: `token` events (`{"text": ...}`) as the LLM generates, then one `done` event with the full `/chat` response plus `ttft_ms` (time to first visible token, also on the `llm` span with `streamed` / `stream_chunks`). Order lookup and refusals emit only `done` — a refusal is held back until the structured event, never streamed as answer text. Failures after the stream opens arrive as an `error` event. Shares the `/chat` rate limit. |
-| `GET /orders/{order_id}` | One order by id. 404 when unknown. |
+| `GET /orders/{order_id}` | One order by id (`1001` or the display form `#1001`, padded/leading zeros ok). 404 when unknown; non-numeric or overlong ids 422 naming `order_id` instead of a misleading 404. |
 | `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
 | `GET /traces` | Most recent traces (newest first), each with its spans. |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
@@ -323,7 +323,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**114 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**116 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -407,7 +407,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 114 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 116 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

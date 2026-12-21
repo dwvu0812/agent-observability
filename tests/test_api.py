@@ -293,6 +293,27 @@ def test_get_order_endpoint(monkeypatch):
     assert client.get("/orders/9999").status_code == 404
 
 
+def test_get_order_accepts_display_id_form(monkeypatch):
+    # Customers copy "#1001" off their confirmation; the chat path
+    # accepts that form, so the endpoint must too (padded / leading
+    # zeros included) instead of 404ing on an order that exists.
+    client, _ = make_client(monkeypatch)
+    for path in ("/orders/%231001", "/orders/%20%231001%20", "/orders/01001"):
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        assert resp.json()["id"] == "1001"
+
+
+def test_get_order_non_numeric_id_is_422_not_404(monkeypatch):
+    # A non-numeric id can never exist; 422 names the client's bug
+    # instead of a misleading "not found".
+    client, _ = make_client(monkeypatch)
+    for path in ("/orders/abc", "/orders/%23", "/orders/1001x", "/orders/" + "1" * 21):
+        resp = client.get(path)
+        assert resp.status_code == 422, path
+        assert "order_id" in resp.json()["detail"]
+
+
 def test_no_key_rag_request_records_error_trace(monkeypatch):
     # No provider monkeypatched and no key in env: /chat must 500 AND
     # still leave an error trace behind.
