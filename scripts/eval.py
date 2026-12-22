@@ -133,7 +133,11 @@ def load_cases(path) -> list:
     for i, case in enumerate(cases, start=1):
         where = f"eval case {i} in {path}"
         if not isinstance(case, dict):
-            raise ValueError(f"{where}: expected an object, got {type(case).__name__}")
+            # ValueError, not TypeError: one error type for every
+            # malformed-cases problem, so main() catches them all.
+            raise ValueError(  # noqa: TRY004
+                f"{where}: expected an object, got {type(case).__name__}"
+            )
         unknown = sorted(set(case) - _CASE_KEYS)
         if unknown:
             raise ValueError(f"{where}: unknown key(s) {unknown} (allowed: {sorted(_CASE_KEYS)})")
