@@ -868,3 +868,59 @@ def test_body_limit_covers_worst_case_legit_body(monkeypatch):
         }
         encoded = json.dumps(worst, ensure_ascii=True).encode()
         assert len(encoded) <= main._chat_body_limit_bytes()
+
+
+# --- Security headers ---------------------------------------------------
+# Answers/traces carry order data and the conversation; nothing may
+# cache them, and error responses from inner middleware are covered too.
+
+
+def test_security_headers_on_health(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    resp = client.get("/health")
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["Referrer-Policy"] == "no-referrer"
+
+
+def test_security_headers_on_chat_answer_and_traces(monkeypatch):
+    """Chat answers and trace rows carry tracking numbers, totals and
+    the conversation itself; they must never be stored by a browser
+    or intermediary cache."""
+    client, _ = make_client(monkeypatch)
+    resp = client.post("/chat", json={"question": "Where is my order #1001?"})
+    assert resp.status_code == 200
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    traces = client.get("/traces")
+    assert traces.headers["Cache-Control"] == "no-store"
+    assert traces.headers["Referrer-Policy"] == "no-referrer"
+
+
+def test_security_headers_on_413(monkeypatch):
+    """The body-cap 413 is raised by inner middleware; the security
+    headers wrap it because that middleware is outermost."""
+    client, _ = make_client(monkeypatch)
+    limit = main._chat_body_limit_bytes()
+    resp = client.post(
+        "/chat",
+        content=b"x" * (limit + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_security_headers_keep_stream_cache_control(monkeypatch):
+    """The SSE stream sets its own Cache-Control: no-cache; a header
+    the downstream app set deliberately is never overwritten, while
+    the missing security headers are still stamped."""
+    client, _ = make_client(monkeypatch)
+    resp = client.post(
+        "/chat/stream", json={"question": "Where is my order #1001?"}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["Cache-Control"] == "no-cache"
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["Referrer-Policy"] == "no-referrer"
