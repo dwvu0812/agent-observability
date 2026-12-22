@@ -777,3 +777,94 @@ def test_traces_limit_still_bounds_the_page(monkeypatch):
     client.post("/chat", json={"question": "What sizes does it come in?"})
     traces = client.get("/traces", params={"limit": 1}).json()["traces"]
     assert len(traces) == 1
+
+
+# --- Chat body size cap -------------------------------------------------
+# The question/history caps run on parsed JSON; these pin the byte cap
+# that runs before parsing, so an oversized body is 413, not buffered.
+
+
+def test_chat_body_over_limit_is_413_on_both_paths(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    limit = main._chat_body_limit_bytes()
+    for path in ("/chat", "/chat/stream"):
+        resp = client.post(
+            path,
+            content=b"x" * (limit + 1),
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert str(limit) in resp.json()["detail"]
+        assert "X-Request-ID" in resp.headers
+
+
+def test_body_limit_counts_streamed_bytes_without_content_length():
+    """Chunked bodies carry no Content-Length to trust; the cap must
+    count actual bytes and cut off mid-stream."""
+    import asyncio
+
+    limit = main._chat_body_limit_bytes()
+    chunks = [b"x" * (limit // 2 + 1), b"y" * (limit // 2 + 1)]
+    sent = []
+
+    async def downstream(scope, receive, send):  # pragma: no cover
+        raise AssertionError("oversized body must not reach the app")
+
+    async def receive():
+        if chunks:
+            return {
+                "type": "http.request",
+                "body": chunks.pop(0),
+                "more_body": bool(chunks),
+            }
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/chat", "headers": []}
+    asyncio.run(main.ChatBodySizeLimitMiddleware(downstream)(scope, receive, send))
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 413
+
+
+def test_body_limit_replays_under_limit_body_intact():
+    import asyncio
+
+    body = b'{"question": "How long is shipping?"}'
+    seen = {}
+
+    async def downstream(scope, receive, send):
+        message = await receive()
+        seen["body"] = message["body"]
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):
+        seen.setdefault("sent", []).append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/chat", "headers": []}
+    asyncio.run(main.ChatBodySizeLimitMiddleware(downstream)(scope, receive, send))
+    assert seen["body"] == body
+    assert seen["sent"][0]["status"] == 200
+
+
+def test_body_limit_covers_worst_case_legit_body(monkeypatch):
+    """Question + full history, every turn at the operator cap and
+    every char \\uXXXX-escaped, must stay under the byte cap — and
+    raising MAX_QUESTION_LENGTH must raise the cap with it."""
+    for cap in (2000, 100_000):
+        monkeypatch.setattr(main.settings, "max_question_length", cap)
+        worst = {
+            "question": "ế" * cap,
+            "history": [
+                {"role": "assistant", "content": "ế" * cap}
+                for _ in range(main.MAX_HISTORY_TURNS)
+            ],
+            "prompt_version": "v2",
+        }
+        encoded = json.dumps(worst, ensure_ascii=True).encode()
+        assert len(encoded) <= main._chat_body_limit_bytes()

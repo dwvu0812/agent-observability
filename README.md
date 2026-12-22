@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**123 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**127 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -323,11 +323,16 @@ sibling repos.
   `/health` + `/ready`, per-request traces in SQLite,
   Langfuse-compatible JSONL export.
 - **Safety:** rate limit 60 req/min per IP on `/chat` (429 with
-  `Retry-After`), CORS allow-list via env, generic 500 handler that
+  `Retry-After`), request-body byte cap on `/chat` + `/chat/stream`
+  derived from `MAX_QUESTION_LENGTH` (413 before JSON parsing,
+  chunked bodies counted as streamed — the length caps alone run
+  on parsed JSON, so an oversized body would otherwise be buffered
+  and parsed without bound), CORS allow-list via env, generic 500
+  handler that
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**123 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**127 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -411,7 +416,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 123 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 127 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
