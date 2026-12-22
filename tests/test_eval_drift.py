@@ -3,6 +3,8 @@ and drift detection."""
 
 import json
 
+import pytest
+
 import scripts.eval as eval_mod
 from scripts import drift
 
@@ -161,3 +163,42 @@ def test_save_run_writes_json_and_sqlite(tmp_path, monkeypatch):
     from app.observability import TraceStore
 
     assert len(TraceStore(tmp_path / "traces.db").list_eval_runs()) == 1
+
+
+def _write_cases(tmp_path, cases):
+    path = tmp_path / "cases.json"
+    path.write_text(json.dumps(cases), encoding="utf-8")
+    return path
+
+
+def test_load_cases_shipped_set_is_valid():
+    cases = eval_mod.load_cases(eval_mod.ROOT / "scripts" / "eval_cases.json")
+    assert len(cases) == 34
+    assert max(eval_mod.JUDGE_CASE_INDICES) <= len(cases)
+
+
+def test_load_cases_rejects_empty_and_unreadable(tmp_path):
+    with pytest.raises(ValueError, match="non-empty"):
+        eval_mod.load_cases(_write_cases(tmp_path, []))
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot read"):
+        eval_mod.load_cases(bad)
+
+
+def test_load_cases_names_the_broken_case(tmp_path):
+    good = {"question": "q?", "expected": "fact", "citation": None}
+    typo = dict(good, question="other?", refusla=True)
+    with pytest.raises(ValueError, match="case 2.*unknown key"):
+        eval_mod.load_cases(_write_cases(tmp_path, [good, typo]))
+    refusal_with_citation = dict(
+        good, question="btc?", refusal=True, citation="docs/faq.md"
+    )
+    with pytest.raises(ValueError, match="refusal cases must have citation null"):
+        eval_mod.load_cases(_write_cases(tmp_path, [refusal_with_citation]))
+
+
+def test_load_cases_rejects_duplicate_questions(tmp_path):
+    case = {"question": "same?", "expected": "fact", "citation": None}
+    with pytest.raises(ValueError, match="duplicate question"):
+        eval_mod.load_cases(_write_cases(tmp_path, [case, dict(case)]))

@@ -96,6 +96,74 @@ _STOPWORDS = {
 }
 
 
+_CASE_KEYS = {"question", "expected", "citation", "refusal"}
+
+
+def _non_empty_str(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _str_or_str_list(value) -> bool:
+    if _non_empty_str(value):
+        return True
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_non_empty_str(v) for v in value)
+    )
+
+
+def load_cases(path) -> list:
+    """Load and validate the eval cases file, failing fast.
+
+    A bare ``json.loads`` let a malformed case surface as a KeyError
+    partway through a live run, an empty file save a 0/0 run into the
+    history the drift script compares, a typo'd key (``refusla``)
+    silently turn a refusal case into a citation-scored one, and a
+    duplicate question double-weight one behaviour in the score.
+    Every problem is named with its 1-based case number instead.
+    """
+    try:
+        cases = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read eval cases {path}: {exc}") from exc
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"eval cases {path}: expected a non-empty JSON list")
+    seen: dict[str, int] = {}
+    for i, case in enumerate(cases, start=1):
+        where = f"eval case {i} in {path}"
+        if not isinstance(case, dict):
+            raise ValueError(f"{where}: expected an object, got {type(case).__name__}")
+        unknown = sorted(set(case) - _CASE_KEYS)
+        if unknown:
+            raise ValueError(f"{where}: unknown key(s) {unknown} (allowed: {sorted(_CASE_KEYS)})")
+        if not _non_empty_str(case.get("question")):
+            raise ValueError(f"{where}: 'question' must be a non-empty string")
+        if not _str_or_str_list(case.get("expected")):
+            raise ValueError(f"{where}: 'expected' must be a non-empty string or list of them")
+        if "citation" not in case or not (
+            case["citation"] is None or _str_or_str_list(case["citation"])
+        ):
+            raise ValueError(
+                f"{where}: 'citation' must be present and null, a string, or a list of strings"
+            )
+        if "refusal" in case and not isinstance(case["refusal"], bool):
+            raise ValueError(f"{where}: 'refusal' must be a boolean")
+        if case.get("refusal") and case["citation"] is not None:
+            raise ValueError(
+                f"{where}: refusal cases must have citation null "
+                "(the scorer never checks a refusal's citation, so a "
+                "non-null one is dead weight that reads as coverage)"
+            )
+        question = case["question"].strip()
+        if question in seen:
+            raise ValueError(
+                f"{where}: duplicate question (first at case {seen[question]}): {question!r}"
+            )
+        seen[question] = i
+    return cases
+
+
 def run_offline(cases):
     """Same extractive offline path as shopify-support-agent: order
     questions through the real ``order_answer`` code, RAG questions
@@ -299,7 +367,10 @@ def main() -> int:
     parser.add_argument("--cases", default=str(ROOT / "scripts" / "eval_cases.json"))
     parser.add_argument("--delay", type=float, default=5.0,
                         help="Seconds between live questions (Gemini free-tier pacing).")
+    from app.prompts import PROMPT_VERSIONS
+
     parser.add_argument("--prompt-version", default="v1",
+                        choices=sorted(PROMPT_VERSIONS),
                         help="Prompt version to send with live requests (recorded with the run).")
     parser.add_argument("--judge", action="store_true",
                         help="Also run the LLM-as-judge on the open-ended cases (needs GEMINI_API_KEY).")
@@ -307,7 +378,11 @@ def main() -> int:
                         help="Run id (default: <mode>_<prompt-version>_<YYYYmmdd-HHMMSS>).")
     args = parser.parse_args()
 
-    cases = json.loads(Path(args.cases).read_text(encoding="utf-8"))
+    try:
+        cases = load_cases(args.cases)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     mode = "live" if args.url else "offline"
     run_id = args.run_id or (
         f"{mode}_{args.prompt_version}_{time.strftime('%Y%m%d-%H%M%S')}"
