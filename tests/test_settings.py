@@ -147,3 +147,77 @@ def test_gemini_embedding_honours_configured_timeout(monkeypatch):
     monkeypatch.setattr(main.urllib.request, "urlopen", fake_urlopen)
     assert main.embed_text("hello") == [0.1, 0.2]
     assert seen["timeout"] == 7.5
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RETRIEVAL_TOP_K",
+        "MAX_QUESTION_LENGTH",
+        "RATE_LIMIT_PER_MINUTE",
+        "ALERT_MIN_SAMPLES",
+    ],
+)
+def test_non_integer_env_knob_names_the_variable(monkeypatch, name):
+    # Bare int(os.getenv(...)) crashed startup with "invalid literal
+    # for int()" naming none of the integer knobs, so the operator
+    # could not tell which setting was typo'd.
+    monkeypatch.setenv(name, "abc")
+    with pytest.raises(ValueError, match=name):
+        Settings()
+
+
+def test_empty_integer_env_knob_names_the_variable(monkeypatch):
+    monkeypatch.setenv("MAX_QUESTION_LENGTH", "")
+    with pytest.raises(ValueError, match="MAX_QUESTION_LENGTH"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RETRIEVAL_MIN_BM25_SCORE",
+        "LLM_TIMEOUT_SECONDS",
+        "ALERT_P95_LATENCY_MS",
+        "ALERT_AVG_COST_USD_PER_REQUEST",
+        "ALERT_ERROR_RATE",
+        "ALERT_REFUSAL_RATE",
+    ],
+)
+def test_non_numeric_float_env_knob_names_the_variable(monkeypatch, name):
+    monkeypatch.setenv(name, "abc")
+    with pytest.raises(ValueError, match=name):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    ("name", "raw"),
+    [("TRACE_RETENTION_DAYS", "abc"), ("TRACE_MAX_TRACES", "1.5")],
+)
+def test_bad_optional_retention_env_names_the_variable(monkeypatch, name, raw):
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match=name):
+        Settings()
+
+
+@pytest.mark.parametrize("value", [0, -5])
+def test_non_positive_trace_max_traces_fails_at_startup(value):
+    # Used to boot fine and only crash inside TraceStore on the first
+    # traced request, instead of naming the knob at startup.
+    with pytest.raises(ValueError, match="TRACE_MAX_TRACES"):
+        Settings(trace_max_traces=value)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_question_length": True},
+        {"retrieval_top_k": 1.5},
+        {"trace_max_traces": True},
+    ],
+)
+def test_direct_bool_or_float_int_settings_rejected(kwargs):
+    # bool is an int subclass and a float cap compares fine, so both
+    # slipped past the ordering checks on direct construction.
+    with pytest.raises(TypeError, match="must be an integer"):
+        Settings(**kwargs)

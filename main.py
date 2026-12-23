@@ -119,14 +119,54 @@ logger.propagate = False
 # ---------------------------------------------------------------------------
 
 
+def _env_int(name: str, default: str) -> int:
+    """Parse an integer env knob, naming the variable on failure.
+
+    Bare ``int(os.getenv(...))`` raises ``invalid literal for int()``
+    without saying WHICH knob is wrong, so an operator who typo'd one
+    of a dozen numeric settings gets a startup crash they cannot
+    locate. ``nan``/``inf``/``1.5``/empty all land here too.
+    """
+    raw = os.getenv(name, default)
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def _env_float(name: str, default: str) -> float:
+    """Parse a float env knob, naming the variable on failure.
+
+    Same trap as _env_int: bare ``float(os.getenv(...))`` crashes
+    startup with ``could not convert string to float`` and no hint
+    which of the float knobs was typo'd. ``nan``/``inf`` still parse
+    here — __post_init__ rejects them as non-finite, also by name.
+    """
+    raw = os.getenv(name, default)
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
+
+
 def _env_optional_float(name: str) -> float | None:
     raw = os.getenv(name)
-    return float(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from None
 
 
 def _env_optional_int(name: str) -> int | None:
     raw = os.getenv(name)
-    return int(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from None
 
 
 # Hard abuse ceiling for one chat message. The operator cap is
@@ -171,19 +211,19 @@ class Settings:
         default_factory=lambda: os.getenv("SHOPIFY_ADMIN_TOKEN") or None
     )
     retrieval_top_k: int = field(
-        default_factory=lambda: int(os.getenv("RETRIEVAL_TOP_K", "3"))
+        default_factory=lambda: _env_int("RETRIEVAL_TOP_K", "3")
     )
     retrieval_min_bm25_score: float = field(
-        default_factory=lambda: float(os.getenv("RETRIEVAL_MIN_BM25_SCORE", "3.0"))
+        default_factory=lambda: _env_float("RETRIEVAL_MIN_BM25_SCORE", "3.0")
     )
     max_question_length: int = field(
-        default_factory=lambda: int(os.getenv("MAX_QUESTION_LENGTH", "2000"))
+        default_factory=lambda: _env_int("MAX_QUESTION_LENGTH", "2000")
     )
     rate_limit_per_minute: int = field(
-        default_factory=lambda: int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
+        default_factory=lambda: _env_int("RATE_LIMIT_PER_MINUTE", "60")
     )
     llm_timeout_seconds: float = field(
-        default_factory=lambda: float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+        default_factory=lambda: _env_float("LLM_TIMEOUT_SECONDS", "60")
     )
     llm_max_retries: int = 3
     cors_origins: list[str] = field(
@@ -213,21 +253,21 @@ class Settings:
         default_factory=lambda: os.getenv("PROMPT_VERSION", DEFAULT_PROMPT_VERSION)
     )
     alert_p95_latency_ms: float = field(
-        default_factory=lambda: float(os.getenv("ALERT_P95_LATENCY_MS", "5000"))
+        default_factory=lambda: _env_float("ALERT_P95_LATENCY_MS", "5000")
     )
     alert_avg_cost_usd_per_request: float = field(
-        default_factory=lambda: float(
-            os.getenv("ALERT_AVG_COST_USD_PER_REQUEST", "0.01")
+        default_factory=lambda: _env_float(
+            "ALERT_AVG_COST_USD_PER_REQUEST", "0.01"
         )
     )
     alert_error_rate: float = field(
-        default_factory=lambda: float(os.getenv("ALERT_ERROR_RATE", "0.05"))
+        default_factory=lambda: _env_float("ALERT_ERROR_RATE", "0.05")
     )
     alert_refusal_rate: float = field(
-        default_factory=lambda: float(os.getenv("ALERT_REFUSAL_RATE", "0.30"))
+        default_factory=lambda: _env_float("ALERT_REFUSAL_RATE", "0.30")
     )
     alert_min_samples: int = field(
-        default_factory=lambda: int(os.getenv("ALERT_MIN_SAMPLES", "20"))
+        default_factory=lambda: _env_int("ALERT_MIN_SAMPLES", "20")
     )
     langfuse_public_key: str | None = field(
         default_factory=lambda: os.getenv("LANGFUSE_PUBLIC_KEY") or None
@@ -245,6 +285,28 @@ class Settings:
         # Fail at startup, not per request: a non-positive cap, rate
         # limit, timeout or top-k silently breaks every chat, and an
         # out-of-range alert rate only surfaces as a 500 from /alerts.
+        # bool is an int subclass (True >= 1) and a float cap compares
+        # fine, so direct construction could smuggle either past the
+        # ordering checks below; the env path already parses real ints.
+        for name in (
+            "retrieval_top_k",
+            "max_question_length",
+            "rate_limit_per_minute",
+            "alert_min_samples",
+            "trace_max_traces",
+        ):
+            value = getattr(self, name)
+            if value is None and name == "trace_max_traces":
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(
+                    f"{name.upper()} must be an integer, got {value!r}"
+                )
+        # TRACE_MAX_TRACES=0 used to boot fine and only crash inside
+        # TraceStore on the first traced request; name it at startup
+        # like TRACE_RETENTION_DAYS already is below.
+        if self.trace_max_traces is not None and self.trace_max_traces <= 0:
+            raise ValueError("TRACE_MAX_TRACES must be positive")
         if not 1 <= self.max_question_length <= ABSOLUTE_MAX_QUESTION_LENGTH:
             raise ValueError(
                 "MAX_QUESTION_LENGTH must be between 1 and "
