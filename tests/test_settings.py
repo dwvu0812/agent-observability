@@ -7,6 +7,8 @@ keeps only an abuse ceiling and the operator cap is enforced in the
 pipeline; invalid settings fail at startup instead of per request.
 """
 
+import math
+
 import pytest
 
 import main
@@ -90,3 +92,58 @@ def test_invalid_settings_fail_at_startup(kwargs):
 def test_valid_settings_construct():
     settings = Settings(max_question_length=5000, alert_error_rate=1)
     assert settings.max_question_length == 5000
+
+@pytest.mark.parametrize(
+    ("kwargs", "name"),
+    [
+        ({"llm_timeout_seconds": math.nan}, "LLM_TIMEOUT_SECONDS"),
+        ({"llm_timeout_seconds": math.inf}, "LLM_TIMEOUT_SECONDS"),
+        ({"retrieval_min_bm25_score": math.nan}, "RETRIEVAL_MIN_BM25_SCORE"),
+        ({"retrieval_min_bm25_score": math.inf}, "RETRIEVAL_MIN_BM25_SCORE"),
+        ({"trace_retention_days": math.nan}, "TRACE_RETENTION_DAYS"),
+        ({"trace_retention_days": math.inf}, "TRACE_RETENTION_DAYS"),
+        ({"trace_retention_days": 0}, "TRACE_RETENTION_DAYS"),
+        ({"alert_p95_latency_ms": math.nan}, "ALERT_P95_LATENCY_MS"),
+        ({"alert_p95_latency_ms": math.inf}, "ALERT_P95_LATENCY_MS"),
+        (
+            {"alert_avg_cost_usd_per_request": math.nan},
+            "ALERT_AVG_COST_USD_PER_REQUEST",
+        ),
+        (
+            {"alert_avg_cost_usd_per_request": math.inf},
+            "ALERT_AVG_COST_USD_PER_REQUEST",
+        ),
+    ],
+)
+def test_non_finite_float_settings_fail_at_startup(kwargs, name):
+    # float("nan")/float("inf") parse fine from the environment and NaN
+    # comparisons are all False, so ordering checks alone let them boot.
+    with pytest.raises(ValueError, match=name):
+        Settings(**kwargs)
+
+
+def test_gemini_embedding_honours_configured_timeout(monkeypatch):
+    # embed_text hardcoded timeout=60 while every other provider call
+    # used settings.llm_timeout_seconds, so the operator knob silently
+    # did not bound embedding calls during ingest/retrieval.
+    seen = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"embedding": {"values": [0.1, 0.2]}}'
+
+    def fake_urlopen(req, timeout=None):
+        seen["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr(main.settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(main.settings, "llm_timeout_seconds", 7.5)
+    monkeypatch.setattr(main.urllib.request, "urlopen", fake_urlopen)
+    assert main.embed_text("hello") == [0.1, 0.2]
+    assert seen["timeout"] == 7.5

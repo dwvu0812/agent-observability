@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**131 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**143 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -313,7 +313,9 @@ sibling repos.
   real token counts. Only one key is needed; OpenAI wins if both
   are set.
 - **Retries + timeouts:** transient provider errors (429 / 5xx) are
-  retried with exponential backoff, up to 3 attempts, 60s timeout.
+  retried with exponential backoff, up to 3 attempts, bounded by
+  `LLM_TIMEOUT_SECONDS` (default 60s, must be finite and positive —
+  `nan`/`inf` fail at startup, embedding calls included).
   A 400 from the provider is not retried.
 - **Observability:** structured JSON logs, `X-Request-ID` on every
   response (a client-supplied id is honoured only if it is a bounded
@@ -336,7 +338,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**131 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**143 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -420,7 +422,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 131 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 143 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

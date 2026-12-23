@@ -252,8 +252,28 @@ class Settings:
             )
         if self.rate_limit_per_minute <= 0:
             raise ValueError("RATE_LIMIT_PER_MINUTE must be positive")
-        if self.llm_timeout_seconds <= 0:
-            raise ValueError("LLM_TIMEOUT_SECONDS must be positive")
+        # float() happily parses "nan"/"inf" from the environment, and
+        # every comparison against NaN is False — so a plain <= 0 check
+        # lets LLM_TIMEOUT_SECONDS=nan boot and then hands NaN to the
+        # provider clients, while =inf silently removes the timeout
+        # bound entirely. Float knobs must be finite, not just ordered.
+        if not math.isfinite(self.llm_timeout_seconds) or (
+            self.llm_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "LLM_TIMEOUT_SECONDS must be a finite positive number"
+            )
+        if not math.isfinite(self.retrieval_min_bm25_score):
+            raise ValueError(
+                "RETRIEVAL_MIN_BM25_SCORE must be a finite number"
+            )
+        if self.trace_retention_days is not None and (
+            not math.isfinite(self.trace_retention_days)
+            or self.trace_retention_days <= 0
+        ):
+            raise ValueError(
+                "TRACE_RETENTION_DAYS must be a finite positive number"
+            )
         if self.retrieval_top_k <= 0:
             raise ValueError("RETRIEVAL_TOP_K must be positive")
         if not 0 < self.alert_error_rate <= 1:
@@ -262,11 +282,18 @@ class Settings:
             raise ValueError("ALERT_REFUSAL_RATE must be in (0, 1]")
         if self.alert_min_samples < 1:
             raise ValueError("ALERT_MIN_SAMPLES must be at least 1")
-        if self.alert_p95_latency_ms <= 0:
-            raise ValueError("ALERT_P95_LATENCY_MS must be positive")
-        if self.alert_avg_cost_usd_per_request < 0:
+        if not math.isfinite(self.alert_p95_latency_ms) or (
+            self.alert_p95_latency_ms <= 0
+        ):
             raise ValueError(
-                "ALERT_AVG_COST_USD_PER_REQUEST must not be negative"
+                "ALERT_P95_LATENCY_MS must be a finite positive number"
+            )
+        if not math.isfinite(self.alert_avg_cost_usd_per_request) or (
+            self.alert_avg_cost_usd_per_request < 0
+        ):
+            raise ValueError(
+                "ALERT_AVG_COST_USD_PER_REQUEST must be a finite "
+                "non-negative number"
             )
 
     @property
@@ -1193,7 +1220,9 @@ def embed_text(text: str) -> list[float]:
             req.add_header("Content-Type", "application/json")
             req.add_header("x-goog-api-key", settings.gemini_api_key)
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with urllib.request.urlopen(
+                    req, timeout=settings.llm_timeout_seconds
+                ) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if not _retryable(exc.code) or attempt == settings.llm_max_retries - 1:
