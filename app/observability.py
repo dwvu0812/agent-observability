@@ -396,11 +396,42 @@ class TraceStore:
         return int(row["n"])
 
     # -- aggregates --------------------------------------------------
-    def metrics(self) -> dict[str, Any]:
+    @staticmethod
+    def _window_cutoff(
+        window_hours: float | None, now: float | None
+    ) -> float | None:
+        """Epoch cutoff for a trailing window, or None for all traces.
+
+        All-time aggregates answer "how has this agent done overall";
+        they cannot answer "is it healthy *now*" — last week's
+        incident keeps p95 breached after the fix ships, and a fresh
+        regression drowns in months of healthy traces. A window
+        scopes the aggregate to recent traces without deleting
+        anything (retention is the destructive knob; this is not).
+        """
+        if window_hours is None:
+            return None
+        if (
+            isinstance(window_hours, bool)
+            or not isinstance(window_hours, (int, float))
+            or not math.isfinite(window_hours)
+            or window_hours <= 0
+        ):
+            raise ValueError("window_hours must be a positive number")
+        return (time.time() if now is None else now) - window_hours * 3600
+
+    def metrics(
+        self,
+        window_hours: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        cutoff = self._window_cutoff(window_hours, now)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT latency_ms, tokens_in, tokens_out, cost_usd, model,"
                 " prompt_version, status FROM traces"
+                + (" WHERE created_at >= ?" if cutoff is not None else ""),
+                (cutoff,) if cutoff is not None else (),
             ).fetchall()
         total = len(rows)
         latencies = [float(r["latency_ms"]) for r in rows]
@@ -449,6 +480,8 @@ class TraceStore:
             return out
 
         return {
+            "window_hours": window_hours,
+            "window_start": cutoff,
             "total_requests": total,
             "total_tokens_in": tokens_in,
             "total_tokens_out": tokens_out,
@@ -482,6 +515,8 @@ class TraceStore:
         refusal_rate_threshold: float = 0.30,
         min_samples: int = 20,
         limit: int = 20,
+        window_hours: float | None = None,
+        now: float | None = None,
     ) -> dict[str, Any]:
         """Threshold checks over stored traces, with the traces to inspect.
 
@@ -499,7 +534,11 @@ class TraceStore:
         not, because refusing is often the correct behaviour — only
         a rising refusal *rate* is a signal. Flagged traces are
         ordered by their worst threshold ratio, so the most extreme
-        offender comes first.
+        offender comes first. ``window_hours`` scopes every check
+        (and the flagged list, and the ``min_samples`` floor) to
+        traces from the last that many hours: without it, a fixed
+        incident keeps the alert breached until retention prunes it,
+        which trains operators to ignore a permanently-red alert.
         """
         if p95_latency_threshold_ms <= 0:
             raise ValueError("p95_latency_threshold_ms must be positive")
@@ -511,10 +550,13 @@ class TraceStore:
             raise ValueError("refusal_rate_threshold must be in (0, 1]")
         if min_samples < 1:
             raise ValueError("min_samples must be at least 1")
+        cutoff = self._window_cutoff(window_hours, now)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT trace_id, question, model, prompt_version, status,"
                 " cost_usd, latency_ms, created_at FROM traces"
+                + (" WHERE created_at >= ?" if cutoff is not None else ""),
+                (cutoff,) if cutoff is not None else (),
             ).fetchall()
         total = len(rows)
         p95_latency = percentile([float(r["latency_ms"]) for r in rows], 95)
@@ -590,6 +632,8 @@ class TraceStore:
             del trace["_worst_ratio"]
         return {
             "status": "alert" if any(c["breached"] for c in checks) else "ok",
+            "window_hours": window_hours,
+            "window_start": cutoff,
             "total_requests": total,
             "checks": checks,
             "flagged_count": flagged_count,

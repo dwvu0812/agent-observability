@@ -2205,11 +2205,18 @@ def get_trace(trace_id: str):
 
 
 @app.get("/metrics")
-def metrics():
-    """Aggregate token / cost / latency numbers over all stored traces,
-    plus the latest eval runs for the dashboard's score-over-time."""
+def metrics(
+    window_hours: float | None = Query(default=None, gt=0, le=8760),
+):
+    """Aggregate token / cost / latency numbers over stored traces,
+    plus the latest eval runs for the dashboard's score-over-time.
+
+    ``window_hours`` scopes the aggregates to the trailing window
+    (e.g. ``?window_hours=24`` for "today"); omitted means all
+    stored traces, and the response echoes ``window_hours`` /
+    ``window_start`` so the scope is never ambiguous."""
     store = get_trace_store()
-    data = store.metrics()
+    data = store.metrics(window_hours=window_hours)
     data["eval_runs"] = [
         {
             "run_id": r["run_id"],
@@ -2238,6 +2245,7 @@ def alerts(
     refusal_rate_threshold: float | None = Query(default=None, gt=0, le=1),
     min_samples: int | None = Query(default=None, ge=1),
     limit: int = Query(default=20, ge=0, le=200),
+    window_hours: float | None = Query(default=None, gt=0, le=8760),
 ):
     """Trace-based alerting over stored traces.
 
@@ -2247,6 +2255,9 @@ def alerts(
     before they can breach); the response also lists individual
     traces over a threshold or in error, worst first, so an operator
     can drill into the offenders via ``GET /traces/{id}``.
+    ``window_hours`` scopes every check to the trailing window, so a
+    fixed incident stops breaching once it ages out instead of
+    waiting for retention to prune it.
     """
     return get_trace_store().alerts(
         p95_latency_threshold_ms=(
@@ -2273,6 +2284,7 @@ def alerts(
             min_samples if min_samples is not None else settings.alert_min_samples
         ),
         limit=limit,
+        window_hours=window_hours,
     )
 
 
