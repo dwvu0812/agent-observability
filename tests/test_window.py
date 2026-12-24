@@ -76,8 +76,8 @@ def test_alerts_fixed_incident_ages_out_of_window(tmp_path):
                    [_trace(50, latency_ms=9000.0, status="error")
                     for _ in range(30)]
                    + [_trace(1) for _ in range(30)])
-    kwargs = dict(p95_latency_threshold_ms=5000, avg_cost_threshold_usd=1.0,
-                  min_samples=20, now=NOW)
+    kwargs = {"p95_latency_threshold_ms": 5000,
+              "avg_cost_threshold_usd": 1.0, "min_samples": 20, "now": NOW}
     assert store.alerts(**kwargs)["status"] == "alert"
     windowed = store.alerts(window_hours=24, **kwargs)
     assert windowed["status"] == "ok"
@@ -92,8 +92,8 @@ def test_alerts_fresh_regression_visible_in_window_only(tmp_path):
     store = _store(tmp_path,
                    [_trace(100) for _ in range(200)]
                    + [_trace(1, latency_ms=9000.0) for _ in range(5)])
-    kwargs = dict(p95_latency_threshold_ms=5000, avg_cost_threshold_usd=1.0,
-                  now=NOW)
+    kwargs = {"p95_latency_threshold_ms": 5000,
+              "avg_cost_threshold_usd": 1.0, "now": NOW}
     assert store.alerts(**kwargs)["status"] == "ok"
     windowed = store.alerts(window_hours=24, **kwargs)
     assert windowed["status"] == "alert"
