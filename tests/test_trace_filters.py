@@ -91,3 +91,65 @@ def test_traces_endpoint_filters_and_echoes_scope(monkeypatch):
     assert client.get(
         "/traces", params={"model": ""}
     ).status_code == 422
+
+
+def test_export_traces_filters_apply_before_limit(monkeypatch):
+    # The incident-file case: errors older than `limit` newer healthy
+    # traces must still export — filtering after the limit (or not at
+    # all, the old behaviour) drops exactly the traces being exported.
+    client, _ = make_client(monkeypatch)
+    store = main.get_trace_store()
+    for i in range(3):
+        store.save_trace(Trace(created_at=NOW - 100 - i, status="error",
+                               question=f"err-{i}"))
+    for i in range(10):
+        store.save_trace(Trace(created_at=NOW - i, status="ok",
+                               question=f"ok-{i}"))
+    body = client.get(
+        "/export/traces", params={"status": "error", "limit": 2}
+    ).json()
+    assert body["trace_count"] == 2
+    assert "err-0" in body["events"] and "err-1" in body["events"]
+    assert "ok-" not in body["events"]
+    assert body["filters"] == {
+        "status": "error", "model": None, "prompt_version": None,
+    }
+
+
+def test_export_traces_filters_and_combined(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    store = main.get_trace_store()
+    store.save_trace(Trace(created_at=NOW, status="refused", model="m1",
+                           prompt_version="v2", question="hit-q"))
+    store.save_trace(Trace(created_at=NOW - 1, status="refused",
+                           model="m1", prompt_version="v1",
+                           question="wrong-version-q"))
+    store.save_trace(Trace(created_at=NOW - 2, status="ok", model="m1",
+                           prompt_version="v2", question="wrong-status-q"))
+    body = client.get("/export/traces", params={
+        "status": "refused", "model": "m1", "prompt_version": "v2",
+    }).json()
+    assert body["trace_count"] == 1
+    assert "hit-q" in body["events"]
+    assert "wrong-" not in body["events"]
+    # Unfiltered export still returns everything, filters echoed null.
+    body = client.get("/export/traces").json()
+    assert body["trace_count"] == 3
+    assert body["filters"] == {
+        "status": None, "model": None, "prompt_version": None,
+    }
+
+
+def test_export_traces_invalid_filters_422(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    # A typo'd status must not export an empty file that reads as
+    # "no errors to export"; empty model likewise.
+    assert client.get(
+        "/export/traces", params={"status": "errors"}
+    ).status_code == 422
+    assert client.get(
+        "/export/traces", params={"model": ""}
+    ).status_code == 422
+    assert client.get(
+        "/export/traces", params={"prompt_version": ""}
+    ).status_code == 422

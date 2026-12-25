@@ -2317,12 +2317,33 @@ def alerts(
 
 
 @app.get("/export/traces")
-def export_traces(limit: int = Query(default=200, ge=1, le=1000)):
+def export_traces(
+    limit: int = Query(default=200, ge=1, le=1000),
+    status: Literal["ok", "refused", "error", "not_found", "cancelled"]
+    | None = Query(default=None),
+    model: str | None = Query(default=None, min_length=1, max_length=200),
+    prompt_version: str | None = Query(
+        default=None, min_length=1, max_length=200
+    ),
+):
     """Download stored traces as JSONL in Langfuse ingestion-API
     format (one event per line: trace-create + span-create). The same
-    file can be replayed into Langfuse Cloud — see README."""
+    file can be replayed into Langfuse Cloud — see README.
+
+    Takes the same ``status`` / ``model`` / ``prompt_version``
+    filters as ``GET /traces`` (AND-combined, applied before
+    ``limit``, echoed back as ``filters``): the operator who just
+    drilled into "errors on prompt v2" exports exactly that set for
+    an incident file, instead of the newest ``limit`` traces of any
+    kind — where older errors fall off the end and healthy traces
+    pad the file. An unknown ``status`` 422s, same as ``/traces``."""
     store = get_trace_store()
-    rows = store.list_traces(limit=limit)
+    rows = store.list_traces(
+        limit=limit,
+        status=status,
+        model=model,
+        prompt_version=prompt_version,
+    )
     traces = []
     for row in rows:
         spans = [Span(name=s["name"], started_at=s["started_at"],
@@ -2345,7 +2366,15 @@ def export_traces(limit: int = Query(default=200, ge=1, le=1000)):
         for event in trace_to_langfuse_events(trace):
             buf.write(json.dumps(event, ensure_ascii=False) + "\n")
     return JSONResponse(
-        content={"events": buf.getvalue(), "trace_count": len(traces)},
+        content={
+            "events": buf.getvalue(),
+            "trace_count": len(traces),
+            "filters": {
+                "status": status,
+                "model": model,
+                "prompt_version": prompt_version,
+            },
+        },
     )
 
 
