@@ -338,6 +338,22 @@ def test_get_order_endpoint(monkeypatch):
     assert client.get("/orders/9999").status_code == 404
 
 
+def test_public_order_view_drops_customer_and_total(monkeypatch):
+    # Order ids are sequential and neither surface verifies ownership,
+    # so the public view must not carry who bought it or for how much
+    # -- on GET /orders/{id} and in the /chat order field alike --
+    # while status/tracking (what the caller asked for) stay.
+    client, _ = make_client(monkeypatch)
+    body = client.get("/orders/1001").json()
+    assert "customer" not in body and "total" not in body
+    assert body["status"] == "delivered" and body["tracking_number"]
+    chat = client.post(
+        "/chat", json={"question": "Where is my order #1001?"}
+    ).json()
+    assert "customer" not in chat["order"] and "total" not in chat["order"]
+    assert chat["order"]["status"] == "delivered"
+
+
 def test_get_order_accepts_display_id_form(monkeypatch):
     # Customers copy "#1001" off their confirmation; the chat path
     # accepts that form, so the endpoint must too (padded / leading

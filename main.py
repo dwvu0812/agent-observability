@@ -505,6 +505,42 @@ class OrderInfo(BaseModel):
     delivered_date: str | None = None
 
 
+class OrderPublic(BaseModel):
+    """The unauthenticated view of an order.
+
+    Order ids are sequential and neither GET /orders/{id} nor the
+    order field in POST /chat verifies the caller owns the order, so
+    the full OrderInfo let anyone walk #1001, #1002, ... and harvest
+    who bought what for how much. This view keeps only what "where
+    is my order?" needs: id, status, items, tracking, carrier and
+    dates -- no customer name, no order total. OrderInfo stays the
+    internal record (shop-data parsing, order_answer); the
+    deterministic answer text never carried the name or total.
+    """
+
+    id: str
+    status: str
+    items: list[OrderItem]
+    tracking_number: str | None = None
+    carrier: str | None = None
+    placed_date: str
+    estimated_delivery: str | None = None
+    delivered_date: str | None = None
+
+    @classmethod
+    def from_order(cls, order: OrderInfo) -> "OrderPublic":
+        return cls(
+            id=order.id,
+            status=order.status,
+            items=order.items,
+            tracking_number=order.tracking_number,
+            carrier=order.carrier,
+            placed_date=order.placed_date,
+            estimated_delivery=order.estimated_delivery,
+            delivered_date=order.delivered_date,
+        )
+
+
 class ProductCard(BaseModel):
     id: str
     name: str
@@ -579,7 +615,7 @@ class ChatResponse(BaseModel):
     # carries no citations/products, so clients never parse answer text.
     # "Order not found" is a real answer and keeps refused=False.
     refused: bool = False
-    order: OrderInfo | None = None
+    order: OrderPublic | None = None
     products: list[ProductCard] = []
     # Observability: every /chat response carries its trace id, so a
     # client can fetch the full trace from GET /traces/{trace_id}.
@@ -1738,7 +1774,7 @@ def _normalize_order_id(order_id: str) -> str:
     return cleaned.lstrip("0") or "0"
 
 
-@app.get("/orders/{order_id}", response_model=OrderInfo)
+@app.get("/orders/{order_id}", response_model=OrderPublic)
 def get_order_endpoint(order_id: str):
     """Look up one order by id. 404 when the order does not exist."""
     normalized = _normalize_order_id(order_id)
@@ -1747,7 +1783,7 @@ def get_order_endpoint(order_id: str):
         raise HTTPException(
             status_code=404, detail=f"Order #{normalized} not found"
         )
-    return order
+    return OrderPublic.from_order(order)
 
 
 @app.get("/products", response_model=list[ProductCard])
@@ -1851,7 +1887,7 @@ def _chat_events(
             ],
             model="order-lookup",
             retrieved=True,
-            order=order,
+            order=OrderPublic.from_order(order),
             trace_id=trace.trace_id,
             prompt_version=prompt_version,
             tokens_in=0,
