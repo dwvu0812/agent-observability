@@ -528,7 +528,7 @@ class OrderPublic(BaseModel):
     delivered_date: str | None = None
 
     @classmethod
-    def from_order(cls, order: OrderInfo) -> "OrderPublic":
+    def from_order(cls, order: OrderInfo) -> OrderPublic:
         return cls(
             id=order.id,
             status=order.status,
