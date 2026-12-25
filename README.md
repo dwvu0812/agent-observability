@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**177 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**178 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -102,7 +102,7 @@ docker compose up --build
 | `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework.  Every stored trace/eval field is HTML-escaped before interpolation — traces carry client-supplied values verbatim (e.g. `prompt_version` as-requested), so the dashboard must not turn them into stored XSS. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). Same `status`/`model`/`prompt_version` filters as `GET /traces` (AND-combined, before `limit`, echoed as `filters`), so an incident export contains exactly the drilled-down set instead of the newest traces of any kind. |
 | `GET /prompts` | The versioned prompt registry. |
-| `POST /admin/docs` | Upload or replace a knowledge-base doc and re-index it. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
+| `POST /admin/docs` | Upload or replace a knowledge-base doc and re-index it. Requires `X-Admin-Token` (constant-time compare) when `ADMIN_TOKEN` is set. |
 
 Example `/chat` response (RAG question):
 
@@ -341,7 +341,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**177 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**178 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -425,7 +425,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 177 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 178 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

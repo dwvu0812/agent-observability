@@ -40,6 +40,7 @@ Then ``GET /health``, ``GET /dashboard`` and
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import math
@@ -2524,7 +2525,16 @@ def admin_upload_doc(
     header ``X-Admin-Token`` with the same value, otherwise 401.
     Re-indexing needs an embedding key (500 without one).
     """
-    if settings.admin_token and x_admin_token != settings.admin_token:
+    # Constant-time compare, on UTF-8 bytes: ``!=`` leaks how much of
+    # the token matched through response timing, and compare_digest
+    # on str raises TypeError for a non-ASCII header value (a 500
+    # where a wrong token should be a plain 401). Same fix
+    # shopify-support-agent took in 873dbb2; this repo was the odd
+    # one out.
+    if settings.admin_token and not hmac.compare_digest(
+        (x_admin_token or "").encode("utf-8"),
+        settings.admin_token.encode("utf-8"),
+    ):
         raise HTTPException(status_code=401, detail="Invalid admin token")
 
     docs_dir = Path(settings.docs_dir)

@@ -764,6 +764,27 @@ def test_admin_docs_rejects_unknown_fields(monkeypatch):
     assert "replace" in resp.text
 
 
+def test_admin_docs_wrong_token_is_401_not_500(monkeypatch, tmp_path):
+    """A wrong token is a 401 however it is wrong: same length, a
+    correct prefix, or non-ASCII bytes in the header (compare_digest
+    on str raises TypeError there, which would surface as a 500).
+    The compare is constant-time so timing cannot leak how much of
+    the token an attacker guessed right."""
+    monkeypatch.setattr(main.settings, "docs_dir", str(tmp_path))
+    monkeypatch.setattr(main.settings, "admin_token", "secret-token")
+    client, _ = make_client(monkeypatch)
+    for wrong in ("secret-tokeX", "secret", "sécret-token"):
+        assert client.post(
+            "/admin/docs",
+            json={"filename": "a.md", "content": "hi"},
+            headers={"X-Admin-Token": wrong.encode("latin-1")},
+        ).status_code == 401, wrong
+    # No header at all is also a plain 401, not a crash on None.
+    assert client.post(
+        "/admin/docs", json={"filename": "a.md", "content": "hi"}
+    ).status_code == 401
+
+
 def test_traces_rejects_out_of_range_limit(monkeypatch):
     """limit used to be silently clamped (0 -> 1, 10000 -> 200), so a
     buggy client got a 200 and never learned its page size was wrong.
