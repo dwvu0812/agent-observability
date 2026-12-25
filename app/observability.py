@@ -128,6 +128,11 @@ class Span:
         return asdict(self)
 
 
+TRACE_STATUSES = frozenset(
+    {"ok", "refused", "error", "not_found", "cancelled"}
+)
+
+
 @dataclass
 class Trace:
     trace_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -136,7 +141,7 @@ class Trace:
     answer: str = ""
     model: str = ""
     prompt_version: str = ""
-    status: str = "ok"  # ok | refused | error | not_found
+    status: str = "ok"  # one of TRACE_STATUSES
     tokens_in: int = 0
     tokens_out: int = 0
     tokens_estimated: bool = True
@@ -360,11 +365,53 @@ class TraceStore:
         ]
         return data
 
-    def list_traces(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_traces(
+        self,
+        limit: int = 50,
+        *,
+        status: str | None = None,
+        model: str | None = None,
+        prompt_version: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest traces first, optionally filtered by exact match.
+
+        Filters are AND-combined and applied in SQL *before* the
+        limit: an operator hunting the last errors (or one prompt
+        version's refusals) must not get an empty page just because
+        ``limit`` newer healthy traces filled it first — filtering
+        after the limit is exactly that bug. An unknown ``status``
+        raises instead of returning ``[]``: a typo'd filter and "no
+        errors stored" are opposite findings, and an empty list
+        cannot tell them apart. Empty ``model``/``prompt_version``
+        raise for the same reason (they would match traces stored
+        without one, which is never what the caller meant).
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            if status not in TRACE_STATUSES:
+                raise ValueError(
+                    "status must be one of "
+                    + ", ".join(sorted(TRACE_STATUSES))
+                )
+            clauses.append("status = ?")
+            params.append(status)
+        for column, value in (
+            ("model", model),
+            ("prompt_version", prompt_version),
+        ):
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{column} filter must be a non-empty string")
+            clauses.append(f"{column} = ?")
+            params.append(value)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM traces ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                f"SELECT * FROM traces{where}"
+                " ORDER BY created_at DESC LIMIT ?",
+                (*params, limit),
             ).fetchall()
             ids = [r["trace_id"] for r in rows]
             spans: dict[str, list[dict[str, Any]]] = {i: [] for i in ids}

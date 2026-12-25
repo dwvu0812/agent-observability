@@ -2186,13 +2186,41 @@ def chat_stream(
 
 
 @app.get("/traces")
-def list_traces(limit: int = Query(default=50, ge=1, le=200)):
+def list_traces(
+    limit: int = Query(default=50, ge=1, le=200),
+    status: Literal["ok", "refused", "error", "not_found", "cancelled"]
+    | None = Query(default=None),
+    model: str | None = Query(default=None, min_length=1, max_length=200),
+    prompt_version: str | None = Query(
+        default=None, min_length=1, max_length=200
+    ),
+):
     """Most recent traces (newest first), each with its spans.
 
-    Out-of-range limits 422 instead of being silently clamped: a
-    client asking for limit=0 or limit=10000 has a bug, and quietly
-    returning 1 or 200 traces hides it (same rule as /alerts)."""
-    return {"traces": get_trace_store().list_traces(limit=limit)}
+    ``status`` / ``model`` / ``prompt_version`` filter by exact
+    match (AND-combined, applied before ``limit``), so "the last
+    20 errors" or "refusals on prompt v2" is one call instead of
+    scanning pages of healthy traces. The response echoes the
+    filters so the scope is never ambiguous. An unknown ``status``
+    422s rather than returning an empty list — a typo and "no
+    errors stored" must not look the same. Out-of-range limits
+    422 instead of being silently clamped: a client asking for
+    limit=0 or limit=10000 has a bug, and quietly returning 1 or
+    200 traces hides it (same rule as /alerts)."""
+    traces = get_trace_store().list_traces(
+        limit=limit,
+        status=status,
+        model=model,
+        prompt_version=prompt_version,
+    )
+    return {
+        "traces": traces,
+        "filters": {
+            "status": status,
+            "model": model,
+            "prompt_version": prompt_version,
+        },
+    }
 
 
 @app.get("/traces/{trace_id}")

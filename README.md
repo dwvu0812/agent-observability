@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**169 test functions** in `tests/` - run with `pytest -q`, the CI gate.
+**173 test functions** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -95,7 +95,7 @@ docker compose up --build
 | `POST /chat/stream` | Same body as `/chat`, Server-Sent Events: `token` events (`{"text": ...}`) as the LLM generates, then one `done` event with the full `/chat` response plus `ttft_ms` (time to first visible token, also on the `llm` span with `streamed` / `stream_chunks`). Order lookup and refusals emit only `done` — a refusal is held back until the structured event, never streamed as answer text. Failures after the stream opens arrive as an `error` event. Shares the `/chat` rate limit. |
 | `GET /orders/{order_id}` | One order by id (`1001` or the display form `#1001`, padded/leading zeros ok). 404 when unknown; non-numeric or overlong ids 422 naming `order_id` instead of a misleading 404. |
 | `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
-| `GET /traces` | Most recent traces (newest first), each with its spans. |
+| `GET /traces` | Most recent traces (newest first), each with its spans. `?status=error`, `?model=<id>`, `?prompt_version=v2` filter by exact match (AND-combined, applied before `limit`, echoed back as `filters`) so "the last 20 errors" is one call; an unknown `status` 422s instead of returning an empty list that looks like "no errors stored". |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
 | `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. `?window_hours=24` scopes every aggregate to the trailing window (response echoes `window_hours`/`window_start`); omitted = all stored traces. |
 | `GET /alerts` | Aggregate p95-latency, avg-cost/request, error-rate, and refusal-rate checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, `ALERT_ERROR_RATE=0.05`, `ALERT_REFUSAL_RATE=0.30`, `ALERT_MIN_SAMPLES=20`, overridable per call; rate checks cannot breach below the sample floor), plus individual traces over a threshold or in error, worst first. `?window_hours=24` scopes every check (and the sample floor) to the trailing window, so a fixed incident stops breaching once it ages out instead of waiting for retention to prune it. |
@@ -341,7 +341,7 @@ sibling repos.
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**169 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**173 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -425,7 +425,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 169 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 173 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
