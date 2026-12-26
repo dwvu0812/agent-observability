@@ -95,12 +95,12 @@ docker compose up --build
 | `POST /chat/stream` | Same body as `/chat`, Server-Sent Events: `token` events (`{"text": ...}`) as the LLM generates, then one `done` event with the full `/chat` response plus `ttft_ms` (time to first visible token, also on the `llm` span with `streamed` / `stream_chunks`). Order lookup and refusals emit only `done` — a refusal is held back until the structured event, never streamed as answer text. Failures after the stream opens arrive as an `error` event. Shares the `/chat` rate limit. |
 | `GET /orders/{order_id}` | One order by id (`1001` or the display form `#1001`, padded/leading zeros ok), public view only: status, items, tracking, carrier, dates — no customer name or order total, since sequential ids are walkable and ownership is not verified (the `/chat` order field uses the same view). 404 when unknown; non-numeric or overlong ids 422 naming `order_id` instead of a misleading 404. |
 | `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
-| `GET /traces` | Most recent traces (newest first), each with its spans. `?status=error`, `?model=<id>`, `?prompt_version=v2` filter by exact match (AND-combined, applied before `limit`, echoed back as `filters`) so "the last 20 errors" is one call; an unknown `status` 422s instead of returning an empty list that looks like "no errors stored". |
-| `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. |
+| `GET /traces` | Most recent traces (newest first), each with its spans. `?status=error`, `?model=<id>`, `?prompt_version=v2` filter by exact match (AND-combined, applied before `limit`, echoed back as `filters`) so "the last 20 errors" is one call; an unknown `status` 422s instead of returning an empty list that looks like "no errors stored". Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (traces carry the question and answer verbatim). |
+| `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (auth checked before existence, so ids cannot be probed). |
 | `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. `?window_hours=24` scopes every aggregate to the trailing window (response echoes `window_hours`/`window_start`); omitted = all stored traces. |
 | `GET /alerts` | Aggregate p95-latency, avg-cost/request, error-rate, and refusal-rate checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, `ALERT_ERROR_RATE=0.05`, `ALERT_REFUSAL_RATE=0.30`, `ALERT_MIN_SAMPLES=20`, overridable per call; rate checks cannot breach below the sample floor), plus individual traces over a threshold or in error, worst first. `?window_hours=24` scopes every check (and the sample floor) to the trailing window, so a fixed incident stops breaching once it ages out instead of waiting for retention to prune it. |
-| `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework.  Every stored trace/eval field is HTML-escaped before interpolation — traces carry client-supplied values verbatim (e.g. `prompt_version` as-requested), so the dashboard must not turn them into stored XSS. |
-| `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). Same `status`/`model`/`prompt_version` filters as `GET /traces` (AND-combined, before `limit`, echoed as `filters`), so an incident export contains exactly the drilled-down set instead of the newest traces of any kind. |
+| `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework.  Every stored trace/eval field is HTML-escaped before interpolation — traces carry client-supplied values verbatim (e.g. `prompt_version` as-requested), so the dashboard must not turn them into stored XSS. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
+| `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). Same `status`/`model`/`prompt_version` filters as `GET /traces` (AND-combined, before `limit`, echoed as `filters`), so an incident export contains exactly the drilled-down set instead of the newest traces of any kind. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
 | `GET /prompts` | The versioned prompt registry. |
 | `POST /admin/docs` | Upload or replace a knowledge-base doc and re-index it. Requires `X-Admin-Token` (constant-time compare) when `ADMIN_TOKEN` is set. |
 
@@ -339,9 +339,10 @@ sibling repos.
   stream's `no-cache` is never overwritten), CORS allow-list via env (validated at startup — credentialed CORS, so `*` fails fast instead of breaking the frontend silently), generic 500
   handler that
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
-  git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
-  requires a token.
-- **Tests + CI:** `pytest` suite (**189 tests**) with fake LLM provider
+  git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs` and the
+  trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
+  `/dashboard` — questions and answers verbatim) require a token.
+- **Tests + CI:** `pytest` suite (**191 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -373,7 +374,7 @@ sibling repos.
 | `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Langfuse host (Cloud or self-hosted) |
 | `GEMINI_3_5_FLASH_LITE_INPUT_USD_PER_M` | `0.30` | Cost override, input $/1M tokens |
 | `GEMINI_3_5_FLASH_LITE_OUTPUT_USD_PER_M` | `2.50` | Cost override, output $/1M tokens |
-| `ADMIN_TOKEN` | — | If set, `/admin/docs` requires `X-Admin-Token` |
+| `ADMIN_TOKEN` | — | If set, `/admin/docs` and the trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`, `/dashboard`) require `X-Admin-Token` |
 | `RETRIEVAL_TOP_K` | `3` | Chunks retrieved per question |
 | `RETRIEVAL_MIN_BM25_SCORE` | `3.0` | Relevance threshold for refusal |
 | `MAX_QUESTION_LENGTH` | `2000` | Max question length (chars) |
@@ -425,7 +426,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 189 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 191 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

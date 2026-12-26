@@ -785,6 +785,53 @@ def test_admin_docs_wrong_token_is_401_not_500(monkeypatch, tmp_path):
     ).status_code == 401
 
 
+def test_trace_reads_require_admin_token_when_set(monkeypatch):
+    """Traces carry the question and answer verbatim, so when
+    ADMIN_TOKEN is set the trace-bearing reads need the same token
+    as /admin/docs — otherwise setting it for production still left
+    every stored conversation readable by anyone reaching the port.
+    The detail route checks auth before existence, so ids cannot be
+    probed either."""
+    monkeypatch.setattr(main.settings, "admin_token", "secret-token")
+    client, _ = make_client(monkeypatch)
+    client.post("/chat", json={"question": "How long is shipping?"})
+    good = {"X-Admin-Token": "secret-token"}
+    trace_id = client.get("/traces", headers=good).json()["traces"][0][
+        "trace_id"
+    ]
+    for path in (
+        "/traces",
+        f"/traces/{trace_id}",
+        "/export/traces",
+        "/dashboard",
+    ):
+        assert client.get(path).status_code == 401, path
+        assert client.get(
+            path, headers={"X-Admin-Token": "secret-tokeX"}
+        ).status_code == 401, path
+        assert client.get(
+            path,
+            headers={"X-Admin-Token": "sécret-token".encode("latin-1")},
+        ).status_code == 401, path
+        assert client.get(path, headers=good).status_code == 200, path
+    # Unknown id: 401 unauthenticated, only then 404.
+    assert client.get("/traces/does-not-exist").status_code == 401
+    assert client.get(
+        "/traces/does-not-exist", headers=good
+    ).status_code == 404
+
+
+def test_trace_reads_open_when_admin_token_unset(monkeypatch):
+    """No ADMIN_TOKEN = local/demo mode: the trace reads stay open,
+    exactly as before, so the dashboard works out of the box."""
+    monkeypatch.setattr(main.settings, "admin_token", None)
+    client, _ = make_client(monkeypatch)
+    client.post("/chat", json={"question": "How long is shipping?"})
+    assert client.get("/traces").status_code == 200
+    assert client.get("/export/traces").status_code == 200
+    assert client.get("/dashboard").status_code == 200
+
+
 def test_traces_rejects_out_of_range_limit(monkeypatch):
     """limit used to be silently clamped (0 -> 1, 10000 -> 200), so a
     buggy client got a 200 and never learned its page size was wrong.

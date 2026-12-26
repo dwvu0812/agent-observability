@@ -2282,6 +2282,27 @@ def chat_stream(
 # ---------------------------------------------------------------------------
 
 
+def _require_admin(x_admin_token: str | None) -> None:
+    """Gate an operator endpoint behind ADMIN_TOKEN when it is set.
+
+    Traces carry the customer's question and the answer verbatim, so
+    the trace-bearing reads (/traces, /traces/{id}, /export/traces,
+    /dashboard) need the same protection as the /admin/docs write:
+    setting ADMIN_TOKEN for production must not leave every stored
+    conversation readable by anyone who can reach the port. Unset
+    means local/demo mode, where the endpoints stay open as before.
+    Constant-time compare on UTF-8 bytes, for the reasons in
+    admin_upload_doc: ``!=`` leaks the matched prefix through
+    timing, and compare_digest on str raises TypeError on a
+    non-ASCII header (a 500 where a wrong token is a plain 401).
+    """
+    if settings.admin_token and not hmac.compare_digest(
+        (x_admin_token or "").encode("utf-8"),
+        settings.admin_token.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Invalid admin token")
+
+
 @app.get("/traces")
 def list_traces(
     limit: int = Query(default=50, ge=1, le=200),
@@ -2291,6 +2312,7 @@ def list_traces(
     prompt_version: str | None = Query(
         default=None, min_length=1, max_length=200
     ),
+    x_admin_token: str | None = Header(default=None),
 ):
     """Most recent traces (newest first), each with its spans.
 
@@ -2303,7 +2325,10 @@ def list_traces(
     errors stored" must not look the same. Out-of-range limits
     422 instead of being silently clamped: a client asking for
     limit=0 or limit=10000 has a bug, and quietly returning 1 or
-    200 traces hides it (same rule as /alerts)."""
+    200 traces hides it (same rule as /alerts). Requires
+    ``X-Admin-Token`` when ``ADMIN_TOKEN`` is set — traces carry
+    the question and answer verbatim."""
+    _require_admin(x_admin_token)
     traces = get_trace_store().list_traces(
         limit=limit,
         status=status,
@@ -2321,8 +2346,14 @@ def list_traces(
 
 
 @app.get("/traces/{trace_id}")
-def get_trace(trace_id: str):
-    """One trace with all its spans. 404 when unknown."""
+def get_trace(
+    trace_id: str, x_admin_token: str | None = Header(default=None)
+):
+    """One trace with all its spans. 404 when unknown. Requires
+    ``X-Admin-Token`` when ``ADMIN_TOKEN`` is set; the check runs
+    before the lookup, so an unauthenticated caller cannot even
+    probe which trace ids exist."""
+    _require_admin(x_admin_token)
     trace = get_trace_store().get_trace(trace_id)
     if trace is None:
         raise HTTPException(status_code=404, detail=f"Trace {trace_id} not found")
@@ -2422,6 +2453,7 @@ def export_traces(
     prompt_version: str | None = Query(
         default=None, min_length=1, max_length=200
     ),
+    x_admin_token: str | None = Header(default=None),
 ):
     """Download stored traces as JSONL in Langfuse ingestion-API
     format (one event per line: trace-create + span-create). The same
@@ -2433,7 +2465,10 @@ def export_traces(
     drilled into "errors on prompt v2" exports exactly that set for
     an incident file, instead of the newest ``limit`` traces of any
     kind — where older errors fall off the end and healthy traces
-    pad the file. An unknown ``status`` 422s, same as ``/traces``."""
+    pad the file. An unknown ``status`` 422s, same as ``/traces``.
+    Requires ``X-Admin-Token`` when ``ADMIN_TOKEN`` is set — the
+    export is every stored conversation in one download."""
+    _require_admin(x_admin_token)
     store = get_trace_store()
     rows = store.list_traces(
         limit=limit,
@@ -2549,9 +2584,12 @@ def _html_escape(text: str) -> str:
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def dashboard():
+def dashboard(x_admin_token: str | None = Header(default=None)):
     """Server-rendered HTML dashboard: totals, p50/p95, cost, tokens,
-    eval score over time, recent traces with span drill-down."""
+    eval score over time, recent traces with span drill-down.
+    Requires ``X-Admin-Token`` when ``ADMIN_TOKEN`` is set — the
+    trace drill-down renders questions and answers."""
+    _require_admin(x_admin_token)
     store = get_trace_store()
     m = store.metrics()
     m["eval_runs"] = [
@@ -2585,17 +2623,9 @@ def admin_upload_doc(
     header ``X-Admin-Token`` with the same value, otherwise 401.
     Re-indexing needs an embedding key (500 without one).
     """
-    # Constant-time compare, on UTF-8 bytes: ``!=`` leaks how much of
-    # the token matched through response timing, and compare_digest
-    # on str raises TypeError for a non-ASCII header value (a 500
-    # where a wrong token should be a plain 401). Same fix
-    # shopify-support-agent took in 873dbb2; this repo was the odd
-    # one out.
-    if settings.admin_token and not hmac.compare_digest(
-        (x_admin_token or "").encode("utf-8"),
-        settings.admin_token.encode("utf-8"),
-    ):
-        raise HTTPException(status_code=401, detail="Invalid admin token")
+    # Same gate as the trace-bearing reads; see _require_admin for
+    # why the compare is constant-time on UTF-8 bytes.
+    _require_admin(x_admin_token)
 
     docs_dir = Path(settings.docs_dir)
     docs_dir.mkdir(parents=True, exist_ok=True)
