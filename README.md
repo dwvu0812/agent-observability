@@ -336,12 +336,12 @@ sibling repos.
   `X-Content-Type-Options: nosniff` + `Referrer-Policy: no-referrer`
   on every response incl. 413/429 (answers/traces carry order data
   and the conversation; a downstream-set header such as the SSE
-  stream's `no-cache` is never overwritten), CORS allow-list via env, generic 500
+  stream's `no-cache` is never overwritten), CORS allow-list via env (validated at startup — credentialed CORS, so `*` fails fast instead of breaking the frontend silently), generic 500
   handler that
   never leaks a stack trace, `.env`, `chroma_db/` and `traces.db`
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs`
   requires a token.
-- **Tests + CI:** `pytest` suite (**178 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**189 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -380,7 +380,7 @@ sibling repos.
 | `RATE_LIMIT_PER_MINUTE` | `60` | Per-IP limit on `/chat` |
 | `LLM_TIMEOUT_SECONDS` | `60` | LLM request timeout |
 | `LOG_LEVEL` | `INFO` | Log level |
-| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins — exact origins only (`https://app.example.com`); `*`, paths, credentials and bad ports fail at startup naming the variable (credentialed CORS rejects `*` in browsers, so it used to boot and break the frontend silently); a trailing slash is normalized |
 
 Notes: `gemini-2.5-flash-lite` is no longer available to new users (404);
 `gemini-3.8-flash` was temporarily overloaded (503) when tested on
@@ -425,7 +425,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 178 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 189 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

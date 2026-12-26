@@ -50,6 +50,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
@@ -358,6 +359,65 @@ class Settings:
                 "ALERT_AVG_COST_USD_PER_REQUEST must be a finite "
                 "non-negative number"
             )
+        # CORS is credentialed (allow_credentials=True below), so a
+        # wildcard origin is never valid here: browsers reject
+        # "*" + credentials, and an operator who sets
+        # CORS_ORIGINS=* for a quick demo gets a silently broken
+        # dashboard/frontend instead of an error naming the knob.
+        # The same silent failure hits origins copied from a
+        # browser bar -- "https://app.example.com/" (trailing
+        # slash) or "app.example.com" (no scheme) never equals an
+        # Origin header, which is scheme://host[:port] with no
+        # path. Normalize the harmless trailing slash and
+        # duplicates; reject the rest at startup. (The sibling
+        # shopify-support-agent, langgraph-support-agent and
+        # vietnamese-rag-chatbot closed this earlier today; this
+        # repo was the odd one out.)
+        if isinstance(self.cors_origins, str) or not isinstance(
+            self.cors_origins, (list, tuple)
+        ):
+            raise TypeError(
+                "cors_origins must be a list of origins, "
+                f"got {self.cors_origins!r}"
+            )
+        normalized: list[str] = []
+        for raw in self.cors_origins:
+            if not isinstance(raw, str):
+                raise TypeError(
+                    f"cors_origins entries must be strings, got {raw!r}"
+                )
+            origin = raw.strip().removesuffix("/")
+            parsed = urllib.parse.urlparse(origin)
+            try:
+                # Accessing .port raises on a non-numeric or
+                # out-of-range port ("example.com:abc"), which
+                # urlparse otherwise lets through and which can
+                # never equal an Origin header either.
+                _ = parsed.port
+                port_ok = True
+            except ValueError:
+                port_ok = False
+            if (
+                not port_ok
+                or origin == "*"
+                or parsed.scheme not in ("http", "https")
+                or not parsed.netloc
+                or parsed.username
+                or parsed.password
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or any(ch.isspace() for ch in origin)
+                or "*" in parsed.netloc
+            ):
+                raise ValueError(
+                    "CORS_ORIGINS entries must be exact origins like "
+                    "https://app.example.com (no '*', path, or "
+                    f"credentials), got {raw!r}"
+                )
+            if origin not in normalized:
+                normalized.append(origin)
+        self.cors_origins = normalized
 
     @property
     def llm_configured(self) -> bool:
