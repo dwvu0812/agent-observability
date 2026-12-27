@@ -41,6 +41,7 @@ Then ``GET /health``, ``GET /dashboard`` and
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -136,6 +137,22 @@ def _env_int(name: str, default: str) -> int:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from None
 
 
+def _env_bool(name: str, default: str) -> bool:
+    """Parse a boolean env knob strictly, naming the variable.
+
+    A typo ("ture", "") must not silently pick a side: for
+    TRUST_PROXY_HEADERS the wrong side either re-opens
+    X-Forwarded-For spoofing or puts every proxied user back in
+    one rate-limit bucket.
+    """
+    raw = os.getenv(name, default).strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (true/false), got {raw!r}")
+
+
 def _env_float(name: str, default: str) -> float:
     """Parse a float env knob, naming the variable on failure.
 
@@ -223,6 +240,14 @@ class Settings:
     )
     rate_limit_per_minute: int = field(
         default_factory=lambda: _env_int("RATE_LIMIT_PER_MINUTE", "60")
+    )
+    # Off by default: X-Forwarded-For is client-supplied text, and
+    # trusting it on a directly exposed port lets anyone mint a fresh
+    # rate-limit bucket per request. Turn it on only behind exactly
+    # one proxy hop (the normal deploy shape: Render, HF Spaces, one
+    # nginx) -- see _client_ip.
+    trust_proxy_headers: bool = field(
+        default_factory=lambda: _env_bool("TRUST_PROXY_HEADERS", "false")
     )
     llm_timeout_seconds: float = field(
         default_factory=lambda: _env_float("LLM_TIMEOUT_SECONDS", "60")
@@ -316,6 +341,14 @@ class Settings:
             )
         if self.rate_limit_per_minute <= 0:
             raise ValueError("RATE_LIMIT_PER_MINUTE must be positive")
+        # "false" is truthy: direct construction with a string could
+        # open X-Forwarded-For spoofing while the operator believes
+        # it is off.
+        if not isinstance(self.trust_proxy_headers, bool):
+            raise TypeError(
+                "TRUST_PROXY_HEADERS must be a boolean, "
+                f"got {self.trust_proxy_headers!r}"
+            )
         # float() happily parses "nan"/"inf" from the environment, and
         # every comparison against NaN is False — so a plain <= 0 check
         # lets LLM_TIMEOUT_SECONDS=nan boot and then hands NaN to the
@@ -1764,11 +1797,40 @@ def _check_rate_limit(client_ip: str, now: float | None = None) -> int | None:
         return None
 
 
+def _client_ip(request: Request) -> str:
+    """The rate-limit bucket key for this request.
+
+    Directly exposed, that is the TCP peer. Behind a proxy (the
+    normal deploy: Render, HF Spaces, nginx) the peer is the proxy,
+    so every customer shared one bucket and one spammer locked out
+    the whole shop. With TRUST_PROXY_HEADERS on, the key is the
+    RIGHTMOST X-Forwarded-For entry: the address the nearest proxy
+    actually saw. Entries to its left are whatever the client
+    claimed and are ignored, so a spoofed prefix cannot mint fresh
+    buckets. That assumes exactly one proxy hop; with more, the
+    rightmost entry is the last proxy and users share a bucket
+    again -- degraded, never spoofable. A malformed entry falls
+    back to the TCP peer instead of becoming its own bucket.
+    (vietnamese-rag-chatbot, shopify-support-agent and
+    langgraph-support-agent closed this on 2026-12-26/27; this repo
+    was the last of the four still keying on the peer.)
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not settings.trust_proxy_headers:
+        return peer
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    candidate = forwarded.rsplit(",", 1)[-1].strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     if request.url.path not in ("/chat", "/chat/stream"):
         return await call_next(request)
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     retry_after = _check_rate_limit(client_ip)
     if retry_after is not None:
         return JSONResponse(

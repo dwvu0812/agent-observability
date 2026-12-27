@@ -271,3 +271,39 @@ def test_cors_trailing_slash_and_duplicates_normalized():
 def test_empty_cors_origins_allowed():
     # No CORS at all is a legitimate deployment (same-origin only).
     assert Settings(cors_origins=[]).cors_origins == []
+
+
+# TRUST_PROXY_HEADERS decides whether X-Forwarded-For may key the
+# rate-limit bucket. Default off (directly exposed, the header is
+# spoofable); a typo must fail at startup instead of silently
+# picking a side -- the wrong side either re-opens spoofing or puts
+# every proxied customer back in one bucket.
+def test_trust_proxy_headers_default_off(monkeypatch):
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    assert Settings().trust_proxy_headers is False
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [("true", True), ("1", True), ("false", False), ("off", False)],
+)
+def test_trust_proxy_headers_env_values(monkeypatch, raw, expected):
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", raw)
+    assert Settings().trust_proxy_headers is expected
+
+
+@pytest.mark.parametrize("raw", ["ture", ""])
+def test_trust_proxy_headers_invalid_env_fails_naming_variable(
+    monkeypatch, raw
+):
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", raw)
+    with pytest.raises(ValueError, match="TRUST_PROXY_HEADERS"):
+        Settings()
+
+
+@pytest.mark.parametrize("value", ["false", 1])
+def test_trust_proxy_headers_direct_non_bool_fails(value):
+    # "false" is truthy: direct construction must not open XFF
+    # spoofing while the operator believes it is off.
+    with pytest.raises(TypeError, match="TRUST_PROXY_HEADERS"):
+        Settings(trust_proxy_headers=value)

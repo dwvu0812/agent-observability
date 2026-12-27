@@ -1,4 +1,4 @@
-"""Rate-limit tests: honest Retry-After and bounded limiter state.
+"""Rate-limit tests: honest Retry-After, bounded state, proxy IP.
 
 The limiter used to answer every 429 with a flat ``Retry-After: 60`` and
 kept one ``_rate_hits`` entry per IP ever seen (only the current IP was
@@ -69,3 +69,71 @@ def test_chat_429_carries_retry_after_and_health_is_unlimited(monkeypatch):
     # The limiter guards chat only; health checks never 429.
     for _ in range(5):
         assert client.get("/health").status_code == 200
+
+
+def test_forwarded_for_ignored_by_default(monkeypatch):
+    # Directly exposed, X-Forwarded-For is client-supplied text:
+    # varying it must not mint a fresh bucket per request.
+    monkeypatch.setattr(main.settings, "trust_proxy_headers", False)
+    client, _ = make_client(monkeypatch)
+    for i in range(3):
+        resp = client.post(
+            "/chat",
+            json={"question": "Where is my order #1001?"},
+            headers={"X-Forwarded-For": f"10.0.0.{i}"},
+        )
+        assert resp.status_code == 200
+    resp = client.post(
+        "/chat",
+        json={"question": "Where is my order #1001?"},
+        headers={"X-Forwarded-For": "10.0.0.99"},
+    )
+    assert resp.status_code == 429
+
+
+def test_trusted_proxy_buckets_by_rightmost_forwarded_ip(monkeypatch):
+    # Behind one proxy hop the TCP peer is the proxy, so without
+    # this every customer shared one bucket. The rightmost entry is
+    # the address the proxy saw; a spoofed prefix left of it is
+    # ignored, and a different real client is unaffected.
+    monkeypatch.setattr(main.settings, "trust_proxy_headers", True)
+    client, _ = make_client(monkeypatch)
+    for i in range(3):
+        resp = client.post(
+            "/chat",
+            json={"question": "Where is my order #1001?"},
+            headers={"X-Forwarded-For": f"10.0.0.{i}, 203.0.113.7"},
+        )
+        assert resp.status_code == 200
+    resp = client.post(
+        "/chat",
+        json={"question": "Where is my order #1001?"},
+        headers={"X-Forwarded-For": "198.51.100.9, 203.0.113.7"},
+    )
+    assert resp.status_code == 429
+    resp = client.post(
+        "/chat",
+        json={"question": "Where is my order #1001?"},
+        headers={"X-Forwarded-For": "203.0.113.8"},
+    )
+    assert resp.status_code == 200
+
+
+def test_trusted_proxy_malformed_forwarded_falls_back_to_peer(monkeypatch):
+    # Garbage must not become its own bucket (that would be a fresh
+    # allowance per distinct garbage string).
+    monkeypatch.setattr(main.settings, "trust_proxy_headers", True)
+    client, _ = make_client(monkeypatch)
+    for i in range(3):
+        resp = client.post(
+            "/chat",
+            json={"question": "Where is my order #1001?"},
+            headers={"X-Forwarded-For": f"not-an-ip-{i}"},
+        )
+        assert resp.status_code == 200
+    resp = client.post(
+        "/chat",
+        json={"question": "Where is my order #1001?"},
+        headers={"X-Forwarded-For": "still-not-an-ip"},
+    )
+    assert resp.status_code == 429

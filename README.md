@@ -327,8 +327,12 @@ sibling repos.
   generated UUID instead of being echoed and persisted verbatim),
   `/health` + `/ready`, per-request traces in SQLite,
   Langfuse-compatible JSONL export.
-- **Safety:** rate limit 60 req/min per IP on `/chat` (429 with
-  `Retry-After`), request-body byte cap on `/chat` + `/chat/stream`
+- **Safety:** rate limit 60 req/min per IP on `/chat` + `/chat/stream`
+  (429 with honest `Retry-After`; opt-in `TRUST_PROXY_HEADERS` keys the
+  bucket on the rightmost `X-Forwarded-For` entry behind exactly one
+  proxy hop — spoofed prefixes ignored, malformed header falls back to
+  the peer, off by default so a directly exposed port cannot be
+  spoofed into fresh buckets), request-body byte cap on `/chat` + `/chat/stream`
   derived from `MAX_QUESTION_LENGTH` (413 before JSON parsing,
   chunked bodies counted as streamed — the length caps alone run
   on parsed JSON, so an oversized body would otherwise be buffered
@@ -342,7 +346,7 @@ sibling repos.
   git-ignored. Set `ADMIN_TOKEN` in production so `/admin/docs` and the
   trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
   `/dashboard` — questions and answers verbatim) require a token.
-- **Tests + CI:** `pytest` suite (**191 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**203 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -378,7 +382,8 @@ sibling repos.
 | `RETRIEVAL_TOP_K` | `3` | Chunks retrieved per question |
 | `RETRIEVAL_MIN_BM25_SCORE` | `3.0` | Relevance threshold for refusal |
 | `MAX_QUESTION_LENGTH` | `2000` | Max question length (chars) |
-| `RATE_LIMIT_PER_MINUTE` | `60` | Per-IP limit on `/chat` |
+| `RATE_LIMIT_PER_MINUTE` | `60` | Per-IP limit on `/chat` + `/chat/stream` |
+| `TRUST_PROXY_HEADERS` | `false` | Behind exactly one proxy hop, key the rate limit on the rightmost `X-Forwarded-For` entry instead of the proxy peer; leave off when directly exposed (header is then spoofable) |
 | `LLM_TIMEOUT_SECONDS` | `60` | LLM request timeout |
 | `LOG_LEVEL` | `INFO` | Log level |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins — exact origins only (`https://app.example.com`); `*`, paths, credentials and bad ports fail at startup naming the variable (credentialed CORS rejects `*` in browsers, so it used to boot and break the frontend silently); a trailing slash is normalized |
@@ -426,7 +431,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 191 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 203 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
