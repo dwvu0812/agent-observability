@@ -3,6 +3,7 @@ estimation, the SQLite trace store, and the Langfuse JSONL export.
 No network, no API key."""
 
 import json
+import math
 import time
 
 from app.observability import (
@@ -293,6 +294,10 @@ def test_alerts_empty_store_and_invalid_thresholds(tmp_path):
     for kwargs in (
         {"p95_latency_threshold_ms": 0, "avg_cost_threshold_usd": 0.01},
         {"p95_latency_threshold_ms": 5000, "avg_cost_threshold_usd": -1},
+        {"p95_latency_threshold_ms": math.nan, "avg_cost_threshold_usd": 0.01},
+        {"p95_latency_threshold_ms": math.inf, "avg_cost_threshold_usd": 0.01},
+        {"p95_latency_threshold_ms": 5000, "avg_cost_threshold_usd": math.nan},
+        {"p95_latency_threshold_ms": 5000, "avg_cost_threshold_usd": math.inf},
         {
             "p95_latency_threshold_ms": 5000,
             "avg_cost_threshold_usd": 0.01,

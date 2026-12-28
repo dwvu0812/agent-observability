@@ -587,10 +587,18 @@ class TraceStore:
         incident keeps the alert breached until retention prunes it,
         which trains operators to ignore a permanently-red alert.
         """
-        if p95_latency_threshold_ms <= 0:
-            raise ValueError("p95_latency_threshold_ms must be positive")
-        if avg_cost_threshold_usd <= 0:
-            raise ValueError("avg_cost_threshold_usd must be positive")
+        if not math.isfinite(p95_latency_threshold_ms) or (
+            p95_latency_threshold_ms <= 0
+        ):
+            raise ValueError(
+                "p95_latency_threshold_ms must be a finite positive number"
+            )
+        if not math.isfinite(avg_cost_threshold_usd) or (
+            avg_cost_threshold_usd <= 0
+        ):
+            raise ValueError(
+                "avg_cost_threshold_usd must be a finite positive number"
+            )
         if not 0 < error_rate_threshold <= 1:
             raise ValueError("error_rate_threshold must be in (0, 1]")
         if not 0 < refusal_rate_threshold <= 1:

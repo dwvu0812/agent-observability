@@ -153,3 +153,12 @@ def test_alerts_endpoint_window_param(monkeypatch):
     assert windowed["flagged_traces"] == []
     resp = client.get("/alerts", params={"window_hours": 0})
     assert resp.status_code == 422
+    # inf/nan parse as floats and pass gt=0; they must 422, not reach
+    # alerts() (500) or the JSON body as Infinity.
+    for params in (
+        {"p95_latency_threshold_ms": "inf"},
+        {"avg_cost_threshold_usd": "nan"},
+        {"window_hours": "inf"},
+    ):
+        resp = client.get("/alerts", params=params)
+        assert resp.status_code == 422, params

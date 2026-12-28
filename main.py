@@ -385,12 +385,16 @@ class Settings:
             raise ValueError(
                 "ALERT_P95_LATENCY_MS must be a finite positive number"
             )
+        # Zero is not a usable threshold either: alerts() divides the
+        # flagged-trace ratio by it and requires positive, so =0 used
+        # to boot fine and then 500 every GET /alerts that relied on
+        # the env default. Name it at startup like the rates above.
         if not math.isfinite(self.alert_avg_cost_usd_per_request) or (
-            self.alert_avg_cost_usd_per_request < 0
+            self.alert_avg_cost_usd_per_request <= 0
         ):
             raise ValueError(
                 "ALERT_AVG_COST_USD_PER_REQUEST must be a finite "
-                "non-negative number"
+                "positive number"
             )
         # CORS is credentialed (allow_credentials=True below), so a
         # wildcard origin is never valid here: browsers reject
@@ -2424,7 +2428,9 @@ def get_trace(
 
 @app.get("/metrics")
 def metrics(
-    window_hours: float | None = Query(default=None, gt=0, le=8760),
+    window_hours: float | None = Query(
+        default=None, gt=0, le=8760, allow_inf_nan=False
+    ),
 ):
     """Aggregate token / cost / latency numbers over stored traces,
     plus the latest eval runs for the dashboard's score-over-time.
@@ -2457,13 +2463,23 @@ def metrics(
 
 @app.get("/alerts")
 def alerts(
-    p95_latency_threshold_ms: float | None = Query(default=None, gt=0),
-    avg_cost_threshold_usd: float | None = Query(default=None, gt=0),
-    error_rate_threshold: float | None = Query(default=None, gt=0, le=1),
-    refusal_rate_threshold: float | None = Query(default=None, gt=0, le=1),
+    p95_latency_threshold_ms: float | None = Query(
+        default=None, gt=0, allow_inf_nan=False
+    ),
+    avg_cost_threshold_usd: float | None = Query(
+        default=None, gt=0, allow_inf_nan=False
+    ),
+    error_rate_threshold: float | None = Query(
+        default=None, gt=0, le=1, allow_inf_nan=False
+    ),
+    refusal_rate_threshold: float | None = Query(
+        default=None, gt=0, le=1, allow_inf_nan=False
+    ),
     min_samples: int | None = Query(default=None, ge=1),
     limit: int = Query(default=20, ge=0, le=200),
-    window_hours: float | None = Query(default=None, gt=0, le=8760),
+    window_hours: float | None = Query(
+        default=None, gt=0, le=8760, allow_inf_nan=False
+    ),
 ):
     """Trace-based alerting over stored traces.
 

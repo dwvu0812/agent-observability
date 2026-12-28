@@ -82,6 +82,7 @@ def test_abuse_ceiling_still_bounds_the_model(monkeypatch):
         {"alert_min_samples": 0},
         {"alert_p95_latency_ms": 0},
         {"alert_avg_cost_usd_per_request": -0.01},
+        {"alert_avg_cost_usd_per_request": 0},
     ],
 )
 def test_invalid_settings_fail_at_startup(kwargs):
