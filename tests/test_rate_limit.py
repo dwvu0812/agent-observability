@@ -137,3 +137,48 @@ def test_trusted_proxy_malformed_forwarded_falls_back_to_peer(monkeypatch):
         headers={"X-Forwarded-For": "still-not-an-ip"},
     )
     assert resp.status_code == 429
+
+
+def test_preflight_does_not_count_and_still_works_when_limited(monkeypatch):
+    # The limiter wraps CORS and filtered by path only, so the
+    # browser's OPTIONS preflight counted as a chat hit: every
+    # widget message cost two hits, and once limited the preflight
+    # got a CORS-less 429 the browser reports as a CORS error.
+    client, _ = make_client(monkeypatch)
+    preflight = {
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "POST",
+    }
+    for _ in range(5):
+        resp = client.options("/chat", headers=preflight)
+        assert resp.status_code == 200
+        assert resp.headers["access-control-allow-origin"] == (
+            "http://localhost:3000"
+        )
+    # The full bucket is still there for real chat work...
+    for _ in range(3):
+        resp = client.post("/chat", json={"question": "Where is my order #1001?"})
+        assert resp.status_code == 200
+    assert (
+        client.post(
+            "/chat", json={"question": "Where is my order #1001?"}
+        ).status_code
+        == 429
+    )
+    # ...and preflight still succeeds while limited, so the browser
+    # lets the POST through to read the real 429 + Retry-After.
+    resp = client.options("/chat/stream", headers=preflight)
+    assert resp.status_code == 200
+    assert "access-control-allow-origin" in resp.headers
+
+
+def test_wrong_method_does_not_burn_quota(monkeypatch):
+    # GET on a chat path 405s without reaching the LLM; it must not
+    # consume the allowance real POSTs need.
+    client, _ = make_client(monkeypatch)
+    for _ in range(5):
+        assert client.get("/chat").status_code == 405
+        assert client.get("/chat/stream").status_code == 405
+    for _ in range(3):
+        resp = client.post("/chat", json={"question": "Where is my order #1001?"})
+        assert resp.status_code == 200

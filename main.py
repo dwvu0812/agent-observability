@@ -1832,7 +1832,18 @@ def _client_ip(request: Request) -> str:
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    if request.url.path not in ("/chat", "/chat/stream"):
+    # Only POST does chat work. This middleware wraps CORS, so a
+    # path-only filter also counted the browser's OPTIONS preflight:
+    # every widget message cost two hits (effective limit halved),
+    # and once limited, the preflight itself got a CORS-less 429 the
+    # browser surfaces as a CORS error, hiding the honest
+    # Retry-After. Wrong-method requests (GET /chat) likewise burned
+    # quota on a 405 that never reaches the LLM. The sibling repos
+    # closed the same hole on 2026-12-29; this was the last one.
+    if request.method != "POST" or request.url.path not in (
+        "/chat",
+        "/chat/stream",
+    ):
         return await call_next(request)
     client_ip = _client_ip(request)
     retry_after = _check_rate_limit(client_ip)
