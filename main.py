@@ -2197,10 +2197,17 @@ def _chat_events(
                             yield ("token", held)
                             held = ""
                     answer = "".join(parts)
-                    if held and answer.strip() != REFUSAL_SENTENCE:
+                    if (
+                        held
+                        and answer.strip()
+                        and answer.strip() != REFUSAL_SENTENCE
+                    ):
                         # A short answer that is a refusal prefix but not
                         # the refusal itself ("I don't know" alone): it
-                        # was held to the end, flush it now.
+                        # was held to the end, flush it now. A
+                        # whitespace-only answer stays held -- it is
+                        # rejected as an empty provider answer below,
+                        # and no token may leak before that error.
                         ttft_ms = (time.time() - started) * 1000
                         yield ("token", held)
                     span.attributes.update(
@@ -2248,6 +2255,25 @@ def _chat_events(
         trace.answer = "LLM provider error"
         _finalize_trace(trace, started)
         raise
+    if not answer.strip():
+        # The provider returned no text without an HTTP error: a
+        # safety-blocked Gemini candidate carries no content parts, an
+        # OpenAI completion can carry null content, a stream can yield
+        # only usage. That is not an answer and not a grounded refusal
+        # either -- the model never said the documents do not cover the
+        # question -- so it must not borrow refused=true, and the
+        # trace must not count as "ok" in /metrics or the alerts
+        # error rate. Tokens/cost stay: the LLM call really happened.
+        trace.status = "error"
+        trace.answer = "LLM provider returned an empty answer"
+        trace.tokens_in = tokens_in
+        trace.tokens_out = tokens_out
+        trace.tokens_estimated = estimated
+        _finalize_trace(trace, started)
+        raise HTTPException(
+            status_code=502,
+            detail="LLM provider returned an empty answer",
+        )
     # The LLM backstop refusal: it passed the relevance threshold but
     # the chunks still do not cover the question. Report it
     # structurally (refused=true, trace status "refused" so /metrics

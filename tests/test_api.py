@@ -184,6 +184,27 @@ def test_llm_refusal_is_structured_and_traced_as_refused(monkeypatch):
     assert [s["name"] for s in trace["spans"]] == ["retrieve", "guardrail", "llm"]
 
 
+def test_empty_llm_answer_is_502_and_traced_as_error(monkeypatch):
+    # A safety-blocked Gemini candidate carries no text parts and an
+    # OpenAI completion can carry null content; both collapse to "".
+    # That must not become a 200 with citations attached to no answer,
+    # and the trace must not count as "ok" in /metrics -- the model
+    # said nothing, which is a provider failure, not a refusal either
+    # (it never said the documents do not cover the question).
+    # Tokens/cost stay on the trace: the LLM call really happened.
+    provider = FakeProvider(answer="   \n", tokens_in=500, tokens_out=0)
+    client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
+    resp = client.post("/chat", json={"question": "Is shipping free?"})
+    assert resp.status_code == 502
+    assert "empty" in resp.json()["detail"]
+    trace = client.get("/traces").json()["traces"][0]
+    assert trace["status"] == "error"
+    assert "empty" in trace["answer"]
+    assert trace["tokens_in"] == 500 and trace["cost_usd"] > 0
+    metrics = client.get("/metrics").json()
+    assert metrics["by_status"] == {"error": 1}
+
+
 def test_prompt_version_recorded_per_request(monkeypatch):
     provider = FakeProvider()
     client, _ = make_client(monkeypatch, chunks=[sample_chunk()], provider=provider)
@@ -650,6 +671,41 @@ def test_chat_stream_mid_stream_error_event_and_trace(monkeypatch):
     assert events[0] == ("token", {"text": "Free "})
     assert events[-1][0] == "error"
     assert events[-1][1]["status"] == 502
+    traces = client.get("/traces").json()["traces"]
+    assert traces[0]["status"] == "error"
+
+
+def test_chat_stream_whitespace_only_is_error_event_not_done(monkeypatch):
+    # Whitespace tokens are held as a possible refusal prefix; a
+    # whitespace-only stream must end in an error event, never a done
+    # event citing documents for "   " -- and no token may leak.
+    provider = FakeProviderStream(chunks=("  ", "\n"))
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=provider
+    )
+    events = parse_sse(
+        client.post("/chat/stream", json={"question": "Is shipping free?"}).text
+    )
+    assert [name for name, _ in events] == ["error"]
+    assert events[0][1]["status"] == 502
+    assert "empty" in events[0][1]["detail"]
+    traces = client.get("/traces").json()["traces"]
+    assert traces[0]["status"] == "error"
+    assert traces[0]["tokens_in"] == 800
+
+
+def test_chat_stream_no_tokens_at_all_is_error_event(monkeypatch):
+    # A provider stream that yields only usage (blocked candidate, no
+    # content parts) is the same empty answer over SSE.
+    provider = FakeProviderStream(chunks=())
+    client, _ = make_client(
+        monkeypatch, chunks=[sample_chunk()], provider=provider
+    )
+    events = parse_sse(
+        client.post("/chat/stream", json={"question": "Is shipping free?"}).text
+    )
+    assert [name for name, _ in events] == ["error"]
+    assert events[0][1]["status"] == 502
     traces = client.get("/traces").json()["traces"]
     assert traces[0]["status"] == "error"
 
