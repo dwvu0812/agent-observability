@@ -1780,10 +1780,23 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 _rate_lock = threading.Lock()
 _rate_hits: dict[str, list[float]] = {}
+# Order lookups get their own bucket: GET /orders/{id} is
+# unauthenticated and ids are sequential, so without a limit anyone
+# could walk 1001, 1002, ... harvesting status/tracking (the public
+# view drops customer/total, status and tracking still leak). A
+# separate bucket means an enumeration probe cannot lock a customer
+# out of chat, and chat traffic cannot lock them out of checking
+# their own order. shopify-support-agent (d4aeb56) and
+# langgraph-support-agent (4ab68fc) closed this; this repo had not.
+_order_rate_hits: dict[str, list[float]] = {}
 _RATE_WINDOW_SECONDS = 60.0
 
 
-def _check_rate_limit(client_ip: str, now: float | None = None) -> int | None:
+def _check_rate_limit(
+    client_ip: str,
+    now: float | None = None,
+    store: dict[str, list[float]] | None = None,
+) -> int | None:
     """Record a hit for ``client_ip``; return Retry-After seconds if limited.
 
     The wait is the real time until the oldest hit leaves the 60s window
@@ -1795,18 +1808,20 @@ def _check_rate_limit(client_ip: str, now: float | None = None) -> int | None:
     """
     if now is None:
         now = time.monotonic()
+    if store is None:
+        store = _rate_hits
     with _rate_lock:
-        for ip in list(_rate_hits):
-            fresh = [t for t in _rate_hits[ip] if now - t < _RATE_WINDOW_SECONDS]
+        for ip in list(store):
+            fresh = [t for t in store[ip] if now - t < _RATE_WINDOW_SECONDS]
             if fresh:
-                _rate_hits[ip] = fresh
+                store[ip] = fresh
             else:
-                del _rate_hits[ip]
-        hits = _rate_hits.get(client_ip, [])
+                del store[ip]
+        hits = store.get(client_ip, [])
         if len(hits) >= settings.rate_limit_per_minute:
             return max(1, math.ceil(hits[0] + _RATE_WINDOW_SECONDS - now))
         hits.append(now)
-        _rate_hits[client_ip] = hits
+        store[client_ip] = hits
         return None
 
 
@@ -1849,13 +1864,19 @@ async def rate_limit_middleware(request: Request, call_next):
     # Retry-After. Wrong-method requests (GET /chat) likewise burned
     # quota on a 405 that never reaches the LLM. The sibling repos
     # closed the same hole on 2026-12-29; this was the last one.
-    if request.method != "POST" or request.url.path not in (
-        "/chat",
-        "/chat/stream",
-    ):
+    path = request.url.path
+    if request.method == "POST" and path in ("/chat", "/chat/stream"):
+        store = _rate_hits
+    elif request.method in ("GET", "HEAD") and path.startswith("/orders/"):
+        # HEAD runs the same lookup, so it must not be a free probe;
+        # invalid/nonexistent ids count too -- finding which ids
+        # exist is the enumeration. Preflight and wrong-method
+        # requests stay free, like the chat paths.
+        store = _order_rate_hits
+    else:
         return await call_next(request)
     client_ip = _client_ip(request)
-    retry_after = _check_rate_limit(client_ip)
+    retry_after = _check_rate_limit(client_ip, store=store)
     if retry_after is not None:
         return JSONResponse(
             status_code=429,

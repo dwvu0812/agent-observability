@@ -333,7 +333,10 @@ sibling repos.
   generated UUID instead of being echoed and persisted verbatim),
   `/health` + `/ready`, per-request traces in SQLite,
   Langfuse-compatible JSONL export.
-- **Safety:** rate limit 60 req/min per IP on `/chat` + `/chat/stream`
+- **Safety:** rate limit 60 req/min per IP on `/chat` + `/chat/stream`, plus a
+  separate same-size bucket on `GET`/`HEAD /orders/{id}` (sequential
+  unauthenticated ids are walkable for status/tracking; a probe there
+  cannot lock out chat, and vice versa)
   (only POST counts — CORS preflight and wrong-method 405s are free,
   so a browser message costs one hit, not two; 429 with honest `Retry-After`; opt-in `TRUST_PROXY_HEADERS` keys the
   bucket on the rightmost `X-Forwarded-For` entry behind exactly one
@@ -354,7 +357,7 @@ sibling repos.
   trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
   `/dashboard`, `/alerts` — questions verbatim) and `/metrics`
   require a token.
-- **Tests + CI:** `pytest` suite (**220 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**223 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -439,7 +442,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 220 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 223 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```

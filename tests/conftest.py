@@ -25,10 +25,14 @@ def _isolate_state(monkeypatch, tmp_path):
     monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     main._shop_data.clear()
+    main._rate_hits.clear()
+    main._order_rate_hits.clear()
     main._trace_store = None
     main._langfuse_exporter = None
     yield
     main._shop_data.clear()
+    main._rate_hits.clear()
+    main._order_rate_hits.clear()
     main._trace_store = None
     main._langfuse_exporter = None
     app.dependency_overrides.clear()

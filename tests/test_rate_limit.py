@@ -16,9 +16,11 @@ from tests.conftest import make_client
 @pytest.fixture(autouse=True)
 def clean_limiter(monkeypatch):
     main._rate_hits.clear()
+    main._order_rate_hits.clear()
     monkeypatch.setattr(main.settings, "rate_limit_per_minute", 3)
     yield
     main._rate_hits.clear()
+    main._order_rate_hits.clear()
 
 
 def test_allows_up_to_limit_then_blocks():
@@ -182,3 +184,54 @@ def test_wrong_method_does_not_burn_quota(monkeypatch):
     for _ in range(3):
         resp = client.post("/chat", json={"question": "Where is my order #1001?"})
         assert resp.status_code == 200
+
+
+def test_order_lookup_is_rate_limited(monkeypatch):
+    # GET /orders/{id} is unauthenticated and ids are sequential:
+    # unlimited, anyone walks 1001, 1002, ... harvesting status and
+    # tracking. Nonexistent-id probes count too -- learning which
+    # ids exist is the enumeration.
+    client, _ = make_client(monkeypatch)
+    assert client.get("/orders/1001").status_code == 200
+    assert client.get("/orders/999999").status_code == 404
+    assert client.get("/orders/not-an-id").status_code == 422
+    resp = client.get("/orders/1002")
+    assert resp.status_code == 429
+    retry_after = int(resp.headers["Retry-After"])
+    assert 1 <= retry_after <= 60
+    assert f"{retry_after} seconds" in resp.json()["detail"]
+
+
+def test_order_bucket_is_separate_from_chat(monkeypatch):
+    # An enumeration probe must not lock the customer out of chat,
+    # and chat traffic must not lock them out of their own order.
+    client, _ = make_client(monkeypatch)
+    for _ in range(3):
+        assert client.get("/orders/1001").status_code == 200
+    assert client.get("/orders/1001").status_code == 429
+    for _ in range(3):
+        resp = client.post("/chat", json={"question": "Where is my order #1001?"})
+        assert resp.status_code == 200
+    assert (
+        client.post(
+            "/chat", json={"question": "Where is my order #1001?"}
+        ).status_code
+        == 429
+    )
+
+
+def test_order_head_counts_but_preflight_and_wrong_method_are_free(monkeypatch):
+    # HEAD runs the same lookup, so it is not a free probe; OPTIONS
+    # preflight and wrong-method requests never reach the lookup
+    # and must not burn the allowance.
+    client, _ = make_client(monkeypatch)
+    preflight = {
+        "Origin": "http://localhost:3000",
+        "Access-Control-Request-Method": "GET",
+    }
+    for _ in range(5):
+        assert client.options("/orders/1001", headers=preflight).status_code == 200
+        assert client.post("/orders/1001").status_code == 405
+    for _ in range(3):
+        assert client.head("/orders/1001").status_code == 200
+    assert client.get("/orders/1001").status_code == 429
