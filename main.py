@@ -2652,6 +2652,18 @@ def _dashboard_html(m: dict[str, Any], traces: list[dict[str, Any]]) -> str:
     plain HTML + a little inline CSS, readable with curl."""
     lat = m["latency_ms"]
     fmt_lat = lambda v: f"{v:.0f} ms" if v is not None else "—"
+    # TTFT only exists for streamed traces; show it (with its sample
+    # count) only when there is one, so a non-streaming deployment
+    # does not render a row of dashes. .get: older metrics dicts and
+    # hand-built test fixtures may not carry the key.
+    ttft = m.get("ttft_ms") or {}
+    ttft_text = (
+        f"TTFT p50 {fmt_lat(ttft.get('p50'))} ·"
+        f" p95 {fmt_lat(ttft.get('p95'))}"
+        f" (n={ttft['count']} streamed) · "
+        if ttft.get("count")
+        else ""
+    )
     eval_rows = ""
     for r in m.get("eval_runs", []):
         eval_rows += (
@@ -2688,7 +2700,7 @@ code{{background:#f0f0f0;padding:0 .2rem}}details{{margin:.5rem 0;border:1px sol
 h1{{font-size:1.4rem}}</style></head><body>
 <h1>Agent Observability — Cotopaxi support agent</h1>
 <p>{m['total_requests']} requests traced · p50 latency {fmt_lat(lat['p50'])} ·
-p95 {fmt_lat(lat['p95'])} · avg cost ${m['avg_cost_usd_per_request']:.6f}/request ·
+p95 {fmt_lat(lat['p95'])} · {ttft_text}avg cost ${m['avg_cost_usd_per_request']:.6f}/request ·
 total cost ${m['total_cost_usd']:.6f} ·
 tokens in {m['total_tokens_in']} / out {m['total_tokens_out']} ·
 Langfuse: {'enabled' if m.get('langfuse_enabled') else 'not configured (local only)'}</p>

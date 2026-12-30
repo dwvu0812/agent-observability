@@ -193,6 +193,67 @@ def test_metrics_breakdown_sums_match_totals(tmp_path):
         ) < 1e-9
 
 
+def _streamed_trace(model, ttft):
+    return Trace(
+        question="q", model=model, prompt_version="v1", status="ok",
+        latency_ms=500, cost_usd=0.001,
+        spans=[Span(name="llm", duration_ms=400,
+                    attributes={"streamed": True, "ttft_ms": ttft})],
+    )
+
+
+def test_metrics_ttft_aggregates_streamed_traces_only(tmp_path):
+    # TTFT exists only on streamed traces that emitted a visible
+    # token. The aggregate must cover that subset (count says how
+    # big it is), ignore null / malformed values instead of dying,
+    # and split by model in the breakdown.
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(_streamed_trace("gemini-3.5-flash-lite", 100))
+    store.save_trace(_streamed_trace("gemini-3.5-flash-lite", 300))
+    store.save_trace(_streamed_trace("gpt-4o-mini", 200))
+    store.save_trace(_streamed_trace("gpt-4o-mini", None))  # held refusal
+    store.save_trace(_streamed_trace("gpt-4o-mini", "fast"))  # malformed
+    store.save_trace(Trace(question="q", model="gpt-4o-mini",
+                           prompt_version="v1", status="ok",
+                           latency_ms=500, cost_usd=0.001))  # not streamed
+    m = store.metrics()
+    assert m["total_requests"] == 6
+    assert m["ttft_ms"] == {
+        "count": 3, "p50": 200, "p95": 300, "min": 100, "max": 300,
+    }
+    gemini = m["breakdowns"]["model"]["gemini-3.5-flash-lite"]
+    assert gemini["ttft_ms"] == {"count": 2, "p50": 100, "p95": 300}
+    gpt = m["breakdowns"]["model"]["gpt-4o-mini"]
+    assert gpt["requests"] == 4
+    assert gpt["ttft_ms"] == {"count": 1, "p50": 200, "p95": 200}
+
+
+def test_metrics_ttft_empty_without_streamed_traces(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(Trace(question="q", latency_ms=10, cost_usd=0.0))
+    m = store.metrics()
+    assert m["ttft_ms"] == {
+        "count": 0, "p50": None, "p95": None, "min": None, "max": None,
+    }
+    assert TraceStore(tmp_path / "e.db").metrics()["ttft_ms"]["count"] == 0
+
+
+def test_metrics_ttft_scoped_by_window(tmp_path):
+    now = 1_800_000_000.0
+    store = TraceStore(tmp_path / "t.db")
+    old = _streamed_trace("gpt-4o-mini", 900)
+    old.created_at = now - 48 * 3600
+    store.save_trace(old)
+    fresh = _streamed_trace("gpt-4o-mini", 120)
+    fresh.created_at = now - 3600
+    store.save_trace(fresh)
+    m = store.metrics(window_hours=24, now=now)
+    assert m["total_requests"] == 1
+    assert m["ttft_ms"]["count"] == 1
+    assert m["ttft_ms"]["p50"] == 120
+    assert store.metrics(now=now)["ttft_ms"]["count"] == 2
+
+
 def test_eval_run_roundtrip(tmp_path):
     store = TraceStore(tmp_path / "t.db")
     run = {

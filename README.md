@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**211 tests** in `tests/` - run with `pytest -q`, the CI gate.
+**214 tests** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -97,7 +97,7 @@ docker compose up --build
 | `GET /products` | The catalog: name, price, availability (`in_stock`), variants. |
 | `GET /traces` | Most recent traces (newest first), each with its spans. `?status=error`, `?model=<id>`, `?prompt_version=v2` filter by exact match (AND-combined, applied before `limit`, echoed back as `filters`) so "the last 20 errors" is one call; an unknown `status` 422s instead of returning an empty list that looks like "no errors stored". Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (traces carry the question and answer verbatim). |
 | `GET /traces/{trace_id}` | One trace with all its spans. 404 when unknown. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (auth checked before existence, so ids cannot be probed). |
-| `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. `?window_hours=24` scopes every aggregate to the trailing window (response echoes `window_hours`/`window_start`); omitted = all stored traces. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (traffic volume and token spend are operator data). |
+| `GET /metrics` | Aggregate token / cost / latency (p50/p95), counts by model / prompt version / status, streaming `ttft_ms` aggregate (`count`/`p50`/`p95`/`min`/`max` over streamed traces only — `count` is the sample size, so a p95 over 3 streams cannot masquerade as one over 3,000), per-model and per-prompt-version `breakdowns` (requests, refusal/error rate, tokens, total + avg cost, p50/p95 latency and TTFT — so a prompt change can be compared on cost vs refusals, not just counted), plus latest eval runs. `?window_hours=24` scopes every aggregate to the trailing window (response echoes `window_hours`/`window_start`); omitted = all stored traces. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (traffic volume and token spend are operator data). |
 | `GET /alerts` | Aggregate p95-latency, avg-cost/request, error-rate, and refusal-rate checks against thresholds (env defaults `ALERT_P95_LATENCY_MS=5000`, `ALERT_AVG_COST_USD_PER_REQUEST=0.01`, `ALERT_ERROR_RATE=0.05`, `ALERT_REFUSAL_RATE=0.30`, `ALERT_MIN_SAMPLES=20`, overridable per call; rate checks cannot breach below the sample floor), plus individual traces over a threshold or in error, worst first. `?window_hours=24` scopes every check (and the sample floor) to the trailing window, so a fixed incident stops breaching once it ages out instead of waiting for retention to prune it. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set (`flagged_traces` carry the customer's question verbatim). |
 | `GET /dashboard` | Server-rendered HTML: totals, p50/p95, cost/request, eval score over time, recent traces with span drill-down. No build step, no JS framework.  Every stored trace/eval field is HTML-escaped before interpolation — traces carry client-supplied values verbatim (e.g. `prompt_version` as-requested), so the dashboard must not turn them into stored XSS. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
 | `GET /export/traces` | Stored traces as JSONL in Langfuse ingestion-API format (one event per line). Same `status`/`model`/`prompt_version` filters as `GET /traces` (AND-combined, before `limit`, echoed as `filters`), so an incident export contains exactly the drilled-down set instead of the newest traces of any kind. Requires `X-Admin-Token` when `ADMIN_TOKEN` is set. |
@@ -154,7 +154,9 @@ customer question ──► order id? ──yes──► tool_call span ──�
   from list prices*, not a bill — and free-tier usage costs $0 in
   reality; the number answers "what would this cost at scale?".
 - **Latency:** per-request total in the trace; p50/p95 over stored
-  traces in `GET /metrics` (nearest-rank percentile). The same
+  traces in `GET /metrics` (nearest-rank percentile), plus a
+  `ttft_ms` aggregate (count/p50/p95/min/max) over streamed traces
+  only — also on the dashboard when any streamed trace exists. The same
   endpoint's `breakdowns` split requests, refusal/error rate, tokens,
   cost and p50/p95 by model and by prompt version — the comparison an
   operator needs after a prompt or model change, which top-level
@@ -348,7 +350,7 @@ sibling repos.
   trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
   `/dashboard`, `/alerts` — questions verbatim) and `/metrics`
   require a token.
-- **Tests + CI:** `pytest` suite (**211 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**214 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -433,7 +435,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 211 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 214 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
@@ -453,10 +455,13 @@ Dockerfile / docker-compose.yml
 - **The LLM-as-judge has run-to-run variance** — that is why its
   verdict never overrides the substring score, and why it only judges
   3 open-ended cases.
-- **Streaming TTFT is measured, not benchmarked**: `ttft_ms` is
+- **Streaming TTFT is aggregated, not alerted on**: `ttft_ms` is
   recorded per request on `/chat/stream` (a client disconnect
-  mid-stream persists a `cancelled` trace with the partial answer),
-  but there is no TTFT aggregate or alert threshold yet.
+  mid-stream persists a `cancelled` trace with the partial answer)
+  and aggregated in `GET /metrics` over streamed traces, but there
+  is no TTFT alert threshold yet, and the aggregate is only as
+  representative as the streamed share of traffic (`count` says
+  how large that share is).
 - **No reranker** (hybrid is vector + BM25 with RRF, no cross-encoder)
   and **no live Shopify connection** (local snapshot + TEST orders;
   the live Admin API client lives in shopify-support-agent).

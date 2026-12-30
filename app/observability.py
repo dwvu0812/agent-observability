@@ -475,13 +475,52 @@ class TraceStore:
         cutoff = self._window_cutoff(window_hours, now)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT latency_ms, tokens_in, tokens_out, cost_usd, model,"
-                " prompt_version, status FROM traces"
+                "SELECT trace_id, latency_ms, tokens_in, tokens_out,"
+                " cost_usd, model, prompt_version, status FROM traces"
                 + (" WHERE created_at >= ?" if cutoff is not None else ""),
+                (cutoff,) if cutoff is not None else (),
+            ).fetchall()
+            span_rows = self._conn.execute(
+                "SELECT s.trace_id, s.attributes FROM spans s"
+                " JOIN traces t ON t.trace_id = s.trace_id"
+                " WHERE s.name = 'llm'"
+                + (" AND t.created_at >= ?" if cutoff is not None else ""),
                 (cutoff,) if cutoff is not None else (),
             ).fetchall()
         total = len(rows)
         latencies = [float(r["latency_ms"]) for r in rows]
+        # TTFT lives on the llm span (only streamed requests that
+        # emitted a visible token have one; a held-back refusal and a
+        # non-streamed /chat never do). Aggregate over that subset
+        # only and report its size as ``count`` -- averaging over all
+        # requests would dilute the number with traces that could
+        # not have a TTFT, and a p95 over 3 samples must not read
+        # like a p95 over 3,000. Malformed attribute values are
+        # skipped, never fatal: observability must not break the
+        # metrics read. If a trace somehow carries several llm
+        # spans, the earliest visible token is its TTFT.
+        ttft_by_trace: dict[str, float] = {}
+        for s in span_rows:
+            try:
+                attrs = json.loads(s["attributes"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            value = attrs.get("ttft_ms") if isinstance(attrs, dict) else None
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                continue
+            tid = s["trace_id"]
+            if tid not in ttft_by_trace or value < ttft_by_trace[tid]:
+                ttft_by_trace[tid] = float(value)
+        ttfts = [
+            ttft_by_trace[r["trace_id"]]
+            for r in rows
+            if r["trace_id"] in ttft_by_trace
+        ]
         tokens_in = sum(int(r["tokens_in"]) for r in rows)
         tokens_out = sum(int(r["tokens_out"]) for r in rows)
         total_cost = sum(float(r["cost_usd"]) for r in rows)
@@ -507,6 +546,11 @@ class TraceStore:
                 n = len(g)
                 g_cost = sum(float(r["cost_usd"]) for r in g)
                 g_lat = [float(r["latency_ms"]) for r in g]
+                g_ttft = [
+                    ttft_by_trace[r["trace_id"]]
+                    for r in g
+                    if r["trace_id"] in ttft_by_trace
+                ]
                 refused = sum(1 for r in g if r["status"] == "refused")
                 errors = sum(1 for r in g if r["status"] == "error")
                 out[name] = {
@@ -522,6 +566,11 @@ class TraceStore:
                     "latency_ms": {
                         "p50": percentile(g_lat, 50),
                         "p95": percentile(g_lat, 95),
+                    },
+                    "ttft_ms": {
+                        "count": len(g_ttft),
+                        "p50": percentile(g_ttft, 50),
+                        "p95": percentile(g_ttft, 95),
                     },
                 }
             return out
@@ -541,6 +590,13 @@ class TraceStore:
                 "p95": percentile(latencies, 95),
                 "min": min(latencies) if latencies else None,
                 "max": max(latencies) if latencies else None,
+            },
+            "ttft_ms": {
+                "count": len(ttfts),
+                "p50": percentile(ttfts, 50),
+                "p95": percentile(ttfts, 95),
+                "min": min(ttfts) if ttfts else None,
+                "max": max(ttfts) if ttfts else None,
             },
             "by_model": by_model,
             "by_prompt_version": by_prompt,
