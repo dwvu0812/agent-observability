@@ -2390,7 +2390,11 @@ def _require_admin(x_admin_token: str | None) -> None:
 
     Traces carry the customer's question and the answer verbatim, so
     the trace-bearing reads (/traces, /traces/{id}, /export/traces,
-    /dashboard) need the same protection as the /admin/docs write:
+    /dashboard) need the same protection as the /admin/docs write.
+    /alerts belongs on that list too -- its flagged_traces carry the
+    customer's question verbatim -- and /metrics is operator data
+    (traffic volume, token spend, eval scores) that setting a token
+    for production should not leave readable by anyone:
     setting ADMIN_TOKEN for production must not leave every stored
     conversation readable by anyone who can reach the port. Unset
     means local/demo mode, where the endpoints stay open as before.
@@ -2468,6 +2472,7 @@ def metrics(
     window_hours: float | None = Query(
         default=None, gt=0, le=8760, allow_inf_nan=False
     ),
+    x_admin_token: str | None = Header(default=None),
 ):
     """Aggregate token / cost / latency numbers over stored traces,
     plus the latest eval runs for the dashboard's score-over-time.
@@ -2475,7 +2480,10 @@ def metrics(
     ``window_hours`` scopes the aggregates to the trailing window
     (e.g. ``?window_hours=24`` for "today"); omitted means all
     stored traces, and the response echoes ``window_hours`` /
-    ``window_start`` so the scope is never ambiguous."""
+    ``window_start`` so the scope is never ambiguous. Requires
+    ``X-Admin-Token`` when ``ADMIN_TOKEN`` is set — traffic volume
+    and token spend are operator data, not a public status page."""
+    _require_admin(x_admin_token)
     store = get_trace_store()
     data = store.metrics(window_hours=window_hours)
     data["eval_runs"] = [
@@ -2517,6 +2525,7 @@ def alerts(
     window_hours: float | None = Query(
         default=None, gt=0, le=8760, allow_inf_nan=False
     ),
+    x_admin_token: str | None = Header(default=None),
 ):
     """Trace-based alerting over stored traces.
 
@@ -2528,8 +2537,11 @@ def alerts(
     can drill into the offenders via ``GET /traces/{id}``.
     ``window_hours`` scopes every check to the trailing window, so a
     fixed incident stops breaching once it ages out instead of
-    waiting for retention to prune it.
+    waiting for retention to prune it. Requires ``X-Admin-Token``
+    when ``ADMIN_TOKEN`` is set — ``flagged_traces`` carry the
+    customer's question verbatim, same as /traces.
     """
+    _require_admin(x_admin_token)
     return get_trace_store().alerts(
         p95_latency_threshold_ms=(
             p95_latency_threshold_ms

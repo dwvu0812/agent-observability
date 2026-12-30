@@ -888,6 +888,39 @@ def test_trace_reads_open_when_admin_token_unset(monkeypatch):
     assert client.get("/dashboard").status_code == 200
 
 
+def test_metrics_and_alerts_require_admin_token_when_set(monkeypatch):
+    """Gating /traces was not enough: /alerts flagged_traces carry
+    the customer's question verbatim, and /metrics exposes traffic
+    volume and token spend. With ADMIN_TOKEN set both need the
+    token; the 401 must not leak the stored question either."""
+    monkeypatch.setattr(main.settings, "admin_token", "secret-token")
+    client, _ = make_client(monkeypatch)
+    client.post("/chat", json={"question": "How long is shipping?"})
+    good = {"X-Admin-Token": "secret-token"}
+    for path in ("/metrics", "/alerts"):
+        resp = client.get(path)
+        assert resp.status_code == 401, path
+        assert "shipping" not in resp.text, path
+        assert client.get(
+            path, headers={"X-Admin-Token": "secret-tokeX"}
+        ).status_code == 401, path
+        assert client.get(
+            path,
+            headers={"X-Admin-Token": "sécret-token".encode("latin-1")},
+        ).status_code == 401, path
+        assert client.get(path, headers=good).status_code == 200, path
+
+
+def test_metrics_and_alerts_open_when_admin_token_unset(monkeypatch):
+    """No ADMIN_TOKEN = local/demo mode: /metrics and /alerts stay
+    open exactly as before, so the CI smoke check and the curl
+    examples in the README keep working out of the box."""
+    monkeypatch.setattr(main.settings, "admin_token", None)
+    client, _ = make_client(monkeypatch)
+    assert client.get("/metrics").status_code == 200
+    assert client.get("/alerts").status_code == 200
+
+
 def test_traces_rejects_out_of_range_limit(monkeypatch):
     """limit used to be silently clamped (0 -> 1, 10000 -> 200), so a
     buggy client got a 200 and never learned its page size was wrong.
