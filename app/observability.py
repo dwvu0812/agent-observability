@@ -467,6 +467,35 @@ class TraceStore:
             raise ValueError("window_hours must be a positive number")
         return (time.time() if now is None else now) - window_hours * 3600
 
+    @staticmethod
+    def _ttft_by_trace(span_rows: list[Any]) -> dict[str, float]:
+        """Earliest valid llm-span ``ttft_ms`` per trace.
+
+        Shared by metrics() and alerts() so both read TTFT the same
+        way: only streamed traces that emitted a visible token have
+        one, malformed values are skipped (never fatal -- observability
+        must not break the read), and if a trace somehow carries
+        several llm spans the earliest visible token is its TTFT.
+        """
+        ttft_by_trace: dict[str, float] = {}
+        for s in span_rows:
+            try:
+                attrs = json.loads(s["attributes"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            value = attrs.get("ttft_ms") if isinstance(attrs, dict) else None
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                continue
+            tid = s["trace_id"]
+            if tid not in ttft_by_trace or value < ttft_by_trace[tid]:
+                ttft_by_trace[tid] = float(value)
+        return ttft_by_trace
+
     def metrics(
         self,
         window_hours: float | None = None,
@@ -499,23 +528,7 @@ class TraceStore:
         # skipped, never fatal: observability must not break the
         # metrics read. If a trace somehow carries several llm
         # spans, the earliest visible token is its TTFT.
-        ttft_by_trace: dict[str, float] = {}
-        for s in span_rows:
-            try:
-                attrs = json.loads(s["attributes"] or "{}")
-            except (TypeError, ValueError):
-                continue
-            value = attrs.get("ttft_ms") if isinstance(attrs, dict) else None
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value < 0
-            ):
-                continue
-            tid = s["trace_id"]
-            if tid not in ttft_by_trace or value < ttft_by_trace[tid]:
-                ttft_by_trace[tid] = float(value)
+        ttft_by_trace = self._ttft_by_trace(span_rows)
         ttfts = [
             ttft_by_trace[r["trace_id"]]
             for r in rows
@@ -614,6 +627,7 @@ class TraceStore:
         *,
         p95_latency_threshold_ms: float,
         avg_cost_threshold_usd: float,
+        p95_ttft_threshold_ms: float | None = None,
         error_rate_threshold: float = 0.05,
         refusal_rate_threshold: float = 0.30,
         min_samples: int = 20,
@@ -623,10 +637,21 @@ class TraceStore:
     ) -> dict[str, Any]:
         """Threshold checks over stored traces, with the traces to inspect.
 
-        Four aggregate checks decide ``status``: p95 latency, average
-        cost per request, error rate, and refusal rate. The two rate
-        checks only breach once at least ``min_samples`` traces are
-        stored — 1 error in 1 request is 100%, and paging on that
+        Aggregate checks decide ``status``: p95 latency, average
+        cost per request, error rate, and refusal rate -- plus p95
+        TTFT over streamed traces when ``p95_ttft_threshold_ms`` is
+        given (the endpoint always passes the env default; direct
+        callers opt in). The rate checks only breach once at least
+        ``min_samples`` traces are stored, and the TTFT check only
+        once at least ``min_samples`` *streamed* traces carry a TTFT:
+        a p95 over 3 streams must not page like a p95 over 3,000, and
+        non-streamed traces cannot dilute or inflate that sample.
+        Below either floor the check reports ``evaluated: False``
+        with the observed value still shown, while individual traces
+        over the TTFT threshold are still flagged (reason ``ttft``).
+        The rate checks' floor is the same idea: they only breach
+        once at least ``min_samples`` traces are stored — 1 error in
+        1 request is 100%, and paging on that
         teaches operators to ignore the alert; below the floor the
         check reports ``evaluated: False`` with the observed rate
         still shown. ``flagged_traces`` is deliberately separate:
@@ -655,6 +680,13 @@ class TraceStore:
             raise ValueError(
                 "avg_cost_threshold_usd must be a finite positive number"
             )
+        if p95_ttft_threshold_ms is not None and (
+            not math.isfinite(p95_ttft_threshold_ms)
+            or p95_ttft_threshold_ms <= 0
+        ):
+            raise ValueError(
+                "p95_ttft_threshold_ms must be a finite positive number"
+            )
         if not 0 < error_rate_threshold <= 1:
             raise ValueError("error_rate_threshold must be in (0, 1]")
         if not 0 < refusal_rate_threshold <= 1:
@@ -669,7 +701,24 @@ class TraceStore:
                 + (" WHERE created_at >= ?" if cutoff is not None else ""),
                 (cutoff,) if cutoff is not None else (),
             ).fetchall()
+            span_rows = (
+                self._conn.execute(
+                    "SELECT s.trace_id, s.attributes FROM spans s"
+                    " JOIN traces t ON t.trace_id = s.trace_id"
+                    " WHERE s.name = 'llm'"
+                    + (" AND t.created_at >= ?" if cutoff is not None else ""),
+                    (cutoff,) if cutoff is not None else (),
+                ).fetchall()
+                if p95_ttft_threshold_ms is not None
+                else []
+            )
         total = len(rows)
+        ttft_by_trace = self._ttft_by_trace(span_rows)
+        ttfts = [
+            ttft_by_trace[r["trace_id"]]
+            for r in rows
+            if r["trace_id"] in ttft_by_trace
+        ]
         p95_latency = percentile([float(r["latency_ms"]) for r in rows], 95)
         avg_cost = (
             sum(float(r["cost_usd"]) for r in rows) / total if total else 0.0
@@ -691,6 +740,22 @@ class TraceStore:
                 "breached": avg_cost > avg_cost_threshold_usd,
             },
         ]
+        if p95_ttft_threshold_ms is not None:
+            p95_ttft = percentile(ttfts, 95)
+            ttft_evaluated = len(ttfts) >= min_samples
+            checks.append({
+                "name": "p95_ttft_ms",
+                "observed": p95_ttft,
+                "threshold": p95_ttft_threshold_ms,
+                "breached": (
+                    ttft_evaluated
+                    and p95_ttft is not None
+                    and p95_ttft > p95_ttft_threshold_ms
+                ),
+                "samples": len(ttfts),
+                "min_samples": min_samples,
+                "evaluated": ttft_evaluated,
+            })
         for name, status_name, threshold in (
             ("error_rate", "error", error_rate_threshold),
             ("refusal_rate", "refused", refusal_rate_threshold),
@@ -712,9 +777,16 @@ class TraceStore:
         for r in rows:
             latency = float(r["latency_ms"])
             cost = float(r["cost_usd"])
+            ttft = ttft_by_trace.get(r["trace_id"])
             reasons = []
             if latency > p95_latency_threshold_ms:
                 reasons.append("latency")
+            if (
+                p95_ttft_threshold_ms is not None
+                and ttft is not None
+                and ttft > p95_ttft_threshold_ms
+            ):
+                reasons.append("ttft")
             if cost > avg_cost_threshold_usd:
                 reasons.append("cost")
             if r["status"] == "error":
@@ -728,12 +800,19 @@ class TraceStore:
                 "prompt_version": r["prompt_version"],
                 "status": r["status"],
                 "latency_ms": latency,
+                "ttft_ms": ttft,
                 "cost_usd": cost,
                 "created_at": r["created_at"],
                 "reasons": reasons,
                 "_worst_ratio": max(
                     latency / p95_latency_threshold_ms,
                     cost / avg_cost_threshold_usd,
+                    (
+                        ttft / p95_ttft_threshold_ms
+                        if ttft is not None
+                        and p95_ttft_threshold_ms is not None
+                        else 0.0
+                    ),
                 ),
             })
         flagged.sort(key=lambda t: t["_worst_ratio"], reverse=True)

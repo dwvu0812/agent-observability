@@ -282,6 +282,9 @@ class Settings:
     alert_p95_latency_ms: float = field(
         default_factory=lambda: _env_float("ALERT_P95_LATENCY_MS", "5000")
     )
+    alert_p95_ttft_ms: float = field(
+        default_factory=lambda: _env_float("ALERT_P95_TTFT_MS", "2000")
+    )
     alert_avg_cost_usd_per_request: float = field(
         default_factory=lambda: _env_float(
             "ALERT_AVG_COST_USD_PER_REQUEST", "0.01"
@@ -384,6 +387,12 @@ class Settings:
         ):
             raise ValueError(
                 "ALERT_P95_LATENCY_MS must be a finite positive number"
+            )
+        if not math.isfinite(self.alert_p95_ttft_ms) or (
+            self.alert_p95_ttft_ms <= 0
+        ):
+            raise ValueError(
+                "ALERT_P95_TTFT_MS must be a finite positive number"
             )
         # Zero is not a usable threshold either: alerts() divides the
         # flagged-trace ratio by it and requires positive, so =0 used
@@ -2514,6 +2523,9 @@ def alerts(
     avg_cost_threshold_usd: float | None = Query(
         default=None, gt=0, allow_inf_nan=False
     ),
+    p95_ttft_threshold_ms: float | None = Query(
+        default=None, gt=0, allow_inf_nan=False
+    ),
     error_rate_threshold: float | None = Query(
         default=None, gt=0, le=1, allow_inf_nan=False
     ),
@@ -2529,10 +2541,12 @@ def alerts(
 ):
     """Trace-based alerting over stored traces.
 
-    Aggregate p95 latency, average cost/request, error rate, and
-    refusal rate are checked against thresholds (env defaults,
-    overridable per call; rate checks need ``min_samples`` traces
-    before they can breach); the response also lists individual
+    Aggregate p95 latency, p95 TTFT over streamed traces, average
+    cost/request, error rate, and refusal rate are checked against
+    thresholds (env defaults, overridable per call; rate checks need
+    ``min_samples`` traces and the TTFT check ``min_samples``
+    streamed traces before they can breach); the response also
+    lists individual
     traces over a threshold or in error, worst first, so an operator
     can drill into the offenders via ``GET /traces/{id}``.
     ``window_hours`` scopes every check to the trailing window, so a
@@ -2552,6 +2566,11 @@ def alerts(
             avg_cost_threshold_usd
             if avg_cost_threshold_usd is not None
             else settings.alert_avg_cost_usd_per_request
+        ),
+        p95_ttft_threshold_ms=(
+            p95_ttft_threshold_ms
+            if p95_ttft_threshold_ms is not None
+            else settings.alert_p95_ttft_ms
         ),
         error_rate_threshold=(
             error_rate_threshold

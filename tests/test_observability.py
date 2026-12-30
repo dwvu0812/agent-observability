@@ -446,3 +446,88 @@ def test_alerts_rate_checks_wait_for_min_samples(tmp_path):
     assert checks["error_rate"]["evaluated"] is False
     assert checks["error_rate"]["breached"] is False
     assert [t["reasons"] for t in result["flagged_traces"]] == [["error"]]
+
+
+def test_alerts_p95_ttft_breach_at_sample_floor(tmp_path):
+    # Streaming getting slower must alert on its own: total latency
+    # can stay under its threshold while time-to-first-token rots.
+    store = TraceStore(tmp_path / "t.db")
+    for _ in range(20):
+        trace = _streamed_trace("gpt-4o-mini", 3000)
+        trace.latency_ms = 4000
+        store.save_trace(trace)
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01,
+        p95_ttft_threshold_ms=2000,
+    )
+
+    assert result["status"] == "alert"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["p95_latency_ms"]["breached"] is False
+    assert checks["p95_ttft_ms"]["observed"] == 3000
+    assert checks["p95_ttft_ms"]["samples"] == 20
+    assert checks["p95_ttft_ms"]["evaluated"] is True
+    assert checks["p95_ttft_ms"]["breached"] is True
+    assert result["flagged_count"] == 20
+    assert all(t["reasons"] == ["ttft"] for t in result["flagged_traces"])
+    assert all(t["ttft_ms"] == 3000 for t in result["flagged_traces"])
+
+
+def test_alerts_p95_ttft_waits_for_streamed_min_samples(tmp_path):
+    # The floor counts streamed traces only: 30 non-streamed traces
+    # must not make a p95 over 3 streams look evaluated. The slow
+    # streams are still flagged individually for drill-down.
+    store = TraceStore(tmp_path / "t.db")
+    for i in range(30):
+        store.save_trace(Trace(question=f"q{i}", latency_ms=100, cost_usd=0.0))
+    for _ in range(3):
+        trace = _streamed_trace("gpt-4o-mini", 9000)
+        trace.latency_ms = 9500
+        store.save_trace(trace)
+
+    result = store.alerts(
+        p95_latency_threshold_ms=20000, avg_cost_threshold_usd=0.01,
+        p95_ttft_threshold_ms=2000,
+    )
+
+    assert result["status"] == "ok"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["p95_ttft_ms"]["observed"] == 9000
+    assert checks["p95_ttft_ms"]["samples"] == 3
+    assert checks["p95_ttft_ms"]["evaluated"] is False
+    assert checks["p95_ttft_ms"]["breached"] is False
+    assert result["flagged_count"] == 3
+    assert all(t["reasons"] == ["ttft"] for t in result["flagged_traces"])
+
+
+def test_alerts_p95_ttft_no_streamed_traces_and_invalid_threshold(tmp_path):
+    store = TraceStore(tmp_path / "t.db")
+    store.save_trace(Trace(question="q", latency_ms=100, cost_usd=0.0))
+    store.save_trace(_streamed_trace("gpt-4o-mini", None))  # held refusal
+    store.save_trace(_streamed_trace("gpt-4o-mini", "fast"))  # malformed
+
+    result = store.alerts(
+        p95_latency_threshold_ms=5000, avg_cost_threshold_usd=0.01,
+        p95_ttft_threshold_ms=2000,
+    )
+
+    assert result["status"] == "ok"
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["p95_ttft_ms"]["observed"] is None
+    assert checks["p95_ttft_ms"]["samples"] == 0
+    assert checks["p95_ttft_ms"]["evaluated"] is False
+    assert checks["p95_ttft_ms"]["breached"] is False
+    assert result["flagged_traces"] == []
+
+    for bad in (0, -1, math.nan, math.inf):
+        try:
+            store.alerts(
+                p95_latency_threshold_ms=5000,
+                avg_cost_threshold_usd=0.01,
+                p95_ttft_threshold_ms=bad,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for ttft={bad}")

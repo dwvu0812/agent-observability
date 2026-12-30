@@ -81,6 +81,7 @@ def test_abuse_ceiling_still_bounds_the_model(monkeypatch):
         {"alert_refusal_rate": 0},
         {"alert_min_samples": 0},
         {"alert_p95_latency_ms": 0},
+        {"alert_p95_ttft_ms": 0},
         {"alert_avg_cost_usd_per_request": -0.01},
         {"alert_avg_cost_usd_per_request": 0},
     ],
@@ -106,6 +107,8 @@ def test_valid_settings_construct():
         ({"trace_retention_days": 0}, "TRACE_RETENTION_DAYS"),
         ({"alert_p95_latency_ms": math.nan}, "ALERT_P95_LATENCY_MS"),
         ({"alert_p95_latency_ms": math.inf}, "ALERT_P95_LATENCY_MS"),
+        ({"alert_p95_ttft_ms": math.nan}, "ALERT_P95_TTFT_MS"),
+        ({"alert_p95_ttft_ms": math.inf}, "ALERT_P95_TTFT_MS"),
         (
             {"alert_avg_cost_usd_per_request": math.nan},
             "ALERT_AVG_COST_USD_PER_REQUEST",
