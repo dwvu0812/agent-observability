@@ -1910,9 +1910,17 @@ def health():
 
 @app.get("/ready", response_model=ReadyResponse)
 def ready(retriever: ChromaRetriever = Depends(get_retriever)):  # noqa: B008
-    """Readiness: can this instance actually answer a question?"""
+    """Readiness: can this instance actually answer a question?
+
+    "ok" needs both halves: an LLM configured AND retrieval
+    available. A key with an empty/broken index answers uncited,
+    so it reports "degraded" (HTTP stays 200 -- degraded is a
+    state to surface, not a crash).
+    """
     retrieval_available = retriever.available()
-    status = "ok" if settings.llm_configured else "degraded"
+    status = (
+        "ok" if settings.llm_configured and retrieval_available else "degraded"
+    )
     return ReadyResponse(
         status=status,
         provider=settings.provider_name,

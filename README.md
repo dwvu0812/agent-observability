@@ -90,7 +90,7 @@ docker compose up --build
 | Endpoint | What it does |
 |---|---|
 | `GET /health` | Liveness, always cheap, no dependency checked. |
-| `GET /ready` | Readiness: is an LLM configured, is retrieval available? |
+| `GET /ready` | Readiness: `status` is `ok` only when an LLM is configured AND retrieval is available; either half missing reports `degraded` (HTTP 200). |
 | `POST /chat {"question": "...", "prompt_version": "v1"}` | Answers in English. Returns `answer`, `citations`, `model`, `retrieved`, plus `order` / `products` when relevant — and `trace_id`, `prompt_version`, `tokens_in/out`, `cost_usd`, `latency_ms`. |
 | `POST /chat/stream` | Same body as `/chat`, Server-Sent Events: `token` events (`{"text": ...}`) as the LLM generates, then one `done` event with the full `/chat` response plus `ttft_ms` (time to first visible token, also on the `llm` span with `streamed` / `stream_chunks`). Order lookup and refusals emit only `done` — a refusal is held back until the structured event, never streamed as answer text. Failures after the stream opens arrive as an `error` event. Shares the `/chat` rate limit. |
 | `GET /orders/{order_id}` | One order by id (`1001` or the display form `#1001`, padded/leading zeros ok), public view only: status, items, tracking, carrier, dates — no customer name or order total, since sequential ids are walkable and ownership is not verified (the `/chat` order field uses the same view). 404 when unknown; non-numeric or overlong ids 422 naming `order_id` instead of a misleading 404. |
@@ -357,7 +357,7 @@ sibling repos.
   trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
   `/dashboard`, `/alerts` — questions verbatim) and `/metrics`
   require a token.
-- **Tests + CI:** `pytest` suite (**223 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**226 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -442,7 +442,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 223 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 226 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
