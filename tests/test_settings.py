@@ -311,3 +311,32 @@ def test_trust_proxy_headers_direct_non_bool_fails(value):
     # spoofing while the operator believes it is off.
     with pytest.raises(TypeError, match="TRUST_PROXY_HEADERS"):
         Settings(trust_proxy_headers=value)
+
+
+# LOG_LEVEL went straight to logger.setLevel(.upper()): "verbose",
+# set-but-empty, or " debug " crashed startup with logging's bare
+# "Unknown level", naming no knob to fix. Case/space forms are
+# normalized; anything else fails here naming LOG_LEVEL.
+@pytest.mark.parametrize(
+    "raw,expected",
+    [("debug", "DEBUG"), (" Warning ", "WARNING"), ("CRITICAL", "CRITICAL")],
+)
+def test_log_level_normalized(raw, expected):
+    assert Settings(log_level=raw).log_level == expected
+
+
+@pytest.mark.parametrize("raw", ["verbose", "", "info2"])
+def test_invalid_log_level_fails_naming_variable(raw):
+    with pytest.raises(ValueError, match="LOG_LEVEL"):
+        Settings(log_level=raw)
+
+
+def test_invalid_log_level_env_fails_naming_variable(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "verbose")
+    with pytest.raises(ValueError, match="LOG_LEVEL"):
+        Settings()
+
+
+def test_log_level_direct_non_string_fails():
+    with pytest.raises(TypeError, match="LOG_LEVEL"):
+        Settings(log_level=10)

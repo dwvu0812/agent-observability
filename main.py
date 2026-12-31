@@ -352,6 +352,32 @@ class Settings:
                 "TRUST_PROXY_HEADERS must be a boolean, "
                 f"got {self.trust_proxy_headers!r}"
             )
+        # LOG_LEVEL went straight to logger.setLevel(.upper()), so
+        # "verbose", "" (set-but-empty in a compose file) or
+        # " debug " crashed startup with logging's bare
+        # "Unknown level" -- nothing naming the knob to fix, and a
+        # non-string direct value died later on .upper(). Normalize
+        # the harmless case/space forms; reject the rest here,
+        # naming LOG_LEVEL like every other knob above.
+        # (shopify-support-agent and langgraph-support-agent closed
+        # this earlier; this repo still passed the raw value through.)
+        if not isinstance(self.log_level, str):
+            raise TypeError(
+                f"LOG_LEVEL must be a string, got {self.log_level!r}"
+            )
+        normalized_level = self.log_level.strip().upper()
+        if normalized_level not in (
+            "DEBUG",
+            "INFO",
+            "WARNING",
+            "ERROR",
+            "CRITICAL",
+        ):
+            raise ValueError(
+                "LOG_LEVEL must be one of DEBUG, INFO, WARNING, "
+                f"ERROR, CRITICAL, got {self.log_level!r}"
+            )
+        self.log_level = normalized_level
         # float() happily parses "nan"/"inf" from the environment, and
         # every comparison against NaN is False — so a plain <= 0 check
         # lets LLM_TIMEOUT_SECONDS=nan boot and then hands NaN to the
@@ -479,7 +505,7 @@ class Settings:
 
 
 settings = Settings()
-logger.setLevel(settings.log_level.upper())
+logger.setLevel(settings.log_level)
 GEMINI_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{settings.gemini_model}:generateContent"

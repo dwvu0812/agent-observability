@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml/badge.svg)](https://github.com/dwvu0812/agent-observability/actions/workflows/ci.yml)
 
-**214 tests** in `tests/` - run with `pytest -q`, the CI gate.
+**234 tests** in `tests/` - run with `pytest -q`, the CI gate.
 
 > "The eval says 32/34, but production is blind: which question costs
 > how much, which one is slow, which one broke after the last prompt
@@ -357,7 +357,7 @@ sibling repos.
   trace-bearing reads (`/traces`, `/traces/{id}`, `/export/traces`,
   `/dashboard`, `/alerts` — questions verbatim) and `/metrics`
   require a token.
-- **Tests + CI:** `pytest` suite (**226 tests**) with fake LLM provider
+- **Tests + CI:** `pytest` suite (**234 tests**) with fake LLM provider
   and fake retriever (no key, no Chroma needed): trace creation for
   every request type, cost math, p50/p95 math, alert thresholds + flagged traces,
   dashboard + metrics endpoints, eval scoring + judge (mocked LLM), drift detection
@@ -396,7 +396,7 @@ sibling repos.
 | `RATE_LIMIT_PER_MINUTE` | `60` | Per-IP limit on `/chat` + `/chat/stream` |
 | `TRUST_PROXY_HEADERS` | `false` | Behind exactly one proxy hop, key the rate limit on the rightmost `X-Forwarded-For` entry instead of the proxy peer; leave off when directly exposed (header is then spoofable) |
 | `LLM_TIMEOUT_SECONDS` | `60` | LLM request timeout |
-| `LOG_LEVEL` | `INFO` | Log level |
+| `LOG_LEVEL` | `INFO` | Log level (`DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`, case/space-insensitive); anything else fails at startup naming the variable instead of crashing in `logging` |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins — exact origins only (`https://app.example.com`); `*`, paths, credentials and bad ports fail at startup naming the variable (credentialed CORS rejects `*` in browsers, so it used to boot and break the frontend silently); a trailing slash is normalized |
 
 Notes: `gemini-2.5-flash-lite` is no longer available to new users (404);
@@ -442,7 +442,7 @@ scripts/eval_cases.json  # the 34 cases (verbatim copy from shopify-support-agen
 scripts/drift.py   # compare two eval runs, flag regressions
 scripts/export_traces.py  # traces -> Langfuse JSONL (+ optional --send)
 eval-runs/         # recorded eval runs (JSON, committed as evidence)
-tests/             # 226 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
+tests/             # 234 tests: traces, cost, percentiles, alerts, retention, dashboard, eval, drift, prompts, exporter, streaming, settings
 Dockerfile / docker-compose.yml
 .github/workflows/ci.yml
 ```
