@@ -1925,16 +1925,23 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 # ---------------------------------------------------------------------------
 # Routes
+#
+# Read routes declare methods=["GET", "HEAD"] explicitly: current
+# FastAPI/Starlette no longer adds HEAD automatically to a GET route,
+# so a plain @app.get now answers HEAD with 405 -- breaking health
+# probes and the order-lookup rate limit, which already counts HEAD
+# as the same lookup. Declaring both keeps HEAD mirroring GET
+# (same handler, same admin gate, body stripped by the framework).
 # ---------------------------------------------------------------------------
 
 
-@app.get("/health", response_model=HealthResponse)
+@app.api_route("/health", methods=["GET", "HEAD"], response_model=HealthResponse)
 def health():
     """Liveness only: the process is up. No dependency is checked here."""
     return HealthResponse(status="ok", provider=settings.provider_name)
 
 
-@app.get("/ready", response_model=ReadyResponse)
+@app.api_route("/ready", methods=["GET", "HEAD"], response_model=ReadyResponse)
 def ready(retriever: ChromaRetriever = Depends(get_retriever)):  # noqa: B008
     """Readiness: can this instance actually answer a question?
 
@@ -1976,7 +1983,7 @@ def _normalize_order_id(order_id: str) -> str:
     return cleaned.lstrip("0") or "0"
 
 
-@app.get("/orders/{order_id}", response_model=OrderPublic)
+@app.api_route("/orders/{order_id}", methods=["GET", "HEAD"], response_model=OrderPublic)
 def get_order_endpoint(order_id: str):
     """Look up one order by id. 404 when the order does not exist."""
     normalized = _normalize_order_id(order_id)
@@ -1988,7 +1995,7 @@ def get_order_endpoint(order_id: str):
     return OrderPublic.from_order(order)
 
 
-@app.get("/products", response_model=list[ProductCard])
+@app.api_route("/products", methods=["GET", "HEAD"], response_model=list[ProductCard])
 def list_products():
     """The shop catalog (name, price, availability, variants)."""
     return [ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")}) for p in load_shop_data()["products"]]
@@ -2474,7 +2481,7 @@ def _require_admin(x_admin_token: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid admin token")
 
 
-@app.get("/traces")
+@app.api_route("/traces", methods=["GET", "HEAD"])
 def list_traces(
     limit: int = Query(default=50, ge=1, le=200),
     status: Literal["ok", "refused", "error", "not_found", "cancelled"]
@@ -2516,7 +2523,7 @@ def list_traces(
     }
 
 
-@app.get("/traces/{trace_id}")
+@app.api_route("/traces/{trace_id}", methods=["GET", "HEAD"])
 def get_trace(
     trace_id: str, x_admin_token: str | None = Header(default=None)
 ):
@@ -2531,7 +2538,7 @@ def get_trace(
     return trace
 
 
-@app.get("/metrics")
+@app.api_route("/metrics", methods=["GET", "HEAD"])
 def metrics(
     window_hours: float | None = Query(
         default=None, gt=0, le=8760, allow_inf_nan=False
@@ -2570,7 +2577,7 @@ def metrics(
     return data
 
 
-@app.get("/alerts")
+@app.api_route("/alerts", methods=["GET", "HEAD"])
 def alerts(
     p95_latency_threshold_ms: float | None = Query(
         default=None, gt=0, allow_inf_nan=False
@@ -2645,7 +2652,7 @@ def alerts(
     )
 
 
-@app.get("/export/traces")
+@app.api_route("/export/traces", methods=["GET", "HEAD"])
 def export_traces(
     limit: int = Query(default=200, ge=1, le=1000),
     status: Literal["ok", "refused", "error", "not_found", "cancelled"]
@@ -2711,7 +2718,7 @@ def export_traces(
     )
 
 
-@app.get("/prompts")
+@app.api_route("/prompts", methods=["GET", "HEAD"])
 def list_prompts():
     """The versioned prompt registry (versions + descriptions)."""
     return {"default": DEFAULT_PROMPT_VERSION, "versions": list_versions()}
@@ -2796,7 +2803,7 @@ def _html_escape(text: str) -> str:
     )
 
 
-@app.get("/dashboard", response_class=HTMLResponse)
+@app.api_route("/dashboard", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def dashboard(x_admin_token: str | None = Header(default=None)):
     """Server-rendered HTML dashboard: totals, p50/p95, cost, tokens,
     eval score over time, recent traces with span drill-down.

@@ -7,6 +7,8 @@ order — must create exactly one trace with the right spans.
 import json
 import uuid
 
+import pytest
+
 import main
 from tests.conftest import (
     FakeProvider,
@@ -1132,3 +1134,43 @@ def test_security_headers_keep_stream_cache_control(monkeypatch):
     assert resp.headers["Cache-Control"] == "no-cache"
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
     assert resp.headers["Referrer-Policy"] == "no-referrer"
+
+
+# Current FastAPI/Starlette no longer adds HEAD automatically to a
+# GET route: plain @app.get answered HEAD with 405, breaking health
+# probes and the HEAD-counts order rate limit. Read routes declare
+# GET+HEAD explicitly, so HEAD mirrors GET with an empty body.
+@pytest.mark.parametrize(
+    "path", ["/health", "/ready", "/products", "/orders/1001", "/prompts"]
+)
+def test_head_mirrors_get_with_empty_body(monkeypatch, path):
+    client, _ = make_client(monkeypatch)
+    get_resp = client.get(path)
+    head_resp = client.head(path)
+    assert get_resp.status_code == 200, path
+    assert head_resp.status_code == 200, path
+    assert head_resp.content == b"", path
+    assert head_resp.headers["content-length"] == str(
+        len(get_resp.content)
+    ), path
+
+
+def test_head_unknown_order_is_404_like_get(monkeypatch):
+    client, _ = make_client(monkeypatch)
+    assert client.get("/orders/999999").status_code == 404
+    head_resp = client.head("/orders/999999")
+    assert head_resp.status_code == 404
+    assert head_resp.content == b""
+
+
+def test_head_still_requires_admin_token_when_set(monkeypatch):
+    """HEAD runs the same handler, so the ADMIN_TOKEN gate applies
+    to it too -- it must not become a token-free existence probe
+    for /traces or /metrics."""
+    monkeypatch.setattr(main.settings, "admin_token", "secret-token")
+    client, _ = make_client(monkeypatch)
+    for path in ("/traces", "/metrics"):
+        assert client.head(path).status_code == 401, path
+        assert client.head(
+            path, headers={"X-Admin-Token": "secret-token"}
+        ).status_code == 200, path
