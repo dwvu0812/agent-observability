@@ -1540,20 +1540,51 @@ def get_order(order_id: str) -> OrderInfo | None:
     return OrderInfo(**raw)
 
 
+def _normalize_product_text(text: str) -> str:
+    """One shape for catalog names and customer text alike.
+
+    Customers type the name the way it reads, not the way the
+    catalog punctuates it: "Mt Cotopaxi T Shirt" for
+    "Mt. Cotopaxi T-Shirt", "Solta Long Sleeve Sun Shirt" for
+    "Long-Sleeve", "Del Dia" for "Del Día", "mens" for "Men's",
+    or a pasted name with double spaces. Accents fold, apostrophes
+    drop, every other punctuation mark becomes a space, whitespace
+    collapses, and the result is space-padded so a match is
+    whole-word -- a generic "travel pack" still names no product.
+    """
+    folded = unicodedata.normalize("NFKD", text)
+    folded = "".join(c for c in folded if not unicodedata.combining(c))
+    folded = folded.lower().replace("'", "").replace("’", "")
+    folded = re.sub(r"[^a-z0-9]+", " ", folded)
+    return f" {' '.join(folded.split())} "
+
+
 def find_products(text: str) -> list[ProductCard]:
     """Products whose name appears in the given text (question or
-    retrieved chunks). Used to attach product cards to a chat answer."""
+    retrieved chunks). Used to attach product cards to a chat answer,
+    rank the named product's chunk first in retrieval, and count as
+    a named product for the relevance-threshold refusal -- so a
+    name typed without the catalog's punctuation must still match,
+    or all three silently weaken."""
     data = load_shop_data()
-    haystack = text.lower()
-    found: list[ProductCard] = []
+    haystack = _normalize_product_text(text)
+    exact: list[ProductCard] = []
+    short_only: list[ProductCard] = []
     for p in data["products"]:
-        name = p["name"].lower()
+        name = _normalize_product_text(p["name"]).strip()
         # Match on the full name or its distinctive first words
-        # ("trailhead hiking backpack", "ridgeLine waterproof jacket").
+        # ("allpa 35l travel", "solta long sleeve"). Full-name
+        # matches rank first: "Encima Fleece Pullover mens" names
+        # the men's variant exactly, and its short form also
+        # matches the women's -- the card the customer asked for
+        # must not sit behind the one they ruled out.
         short = " ".join(name.split()[:3])
-        if name in haystack or short in haystack:
-            found.append(ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")}))
-    return found[:3]
+        card = ProductCard(**{k: p[k] for k in ("id", "name", "price", "in_stock", "variants")})
+        if f" {name} " in haystack:
+            exact.append(card)
+        elif f" {short} " in haystack:
+            short_only.append(card)
+    return (exact + short_only)[:3]
 
 
 _ORDER_PATTERNS = [
